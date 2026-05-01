@@ -43,14 +43,25 @@
 
     <form method="post" action="{% url 'sessions:watch_next' %}" id="watch-form">
       {% csrf_token %}
-      <h3 class="mb-3 text-lg font-semibold">다음 미완료 동영상 시청</h3>
+      <h3 class="mb-3 text-lg font-semibold">연속 시청</h3>
       <div class="flex items-center gap-2.5">
-        <button type="button" class="inline-flex h-11 w-11 flex-none items-center justify-center rounded-lg bg-slate-600 p-0 font-bold text-white" onclick="document.getElementById('watch-settings').showModal()" aria-label="다음 동영상 시청 설정">⚙</button>
-        <button type="submit" class="min-h-11 w-full flex-1 rounded-lg bg-blue-700 px-4 py-2.5 font-bold text-white">다음 동영상 열고 시청</button>
+        <button type="button" class="inline-flex h-11 w-11 flex-none items-center justify-center rounded-lg bg-slate-600 p-0 font-bold text-white" onclick="document.getElementById('watch-settings').showModal()" aria-label="연속 시청 설정">⚙</button>
+        <button
+          type="submit"
+          id="continuous-watch-button"
+          class="min-h-11 w-full flex-1 rounded-lg px-4 py-2.5 font-bold text-white {% if continuous_watch.running %}bg-red-700{% else %}bg-blue-700{% endif %}"
+        >{% if continuous_watch.running %}연속 시청 정지{% else %}연속 시청 시작{% endif %}</button>
       </div>
+      <p id="continuous-watch-status" class="mt-2 text-sm text-slate-500">
+        {% if continuous_watch.running %}
+          연속 시청이 실행 중입니다. 터미널의 [Watch] 로그에서 진행률을 확인할 수 있습니다.
+        {% else %}
+          버튼을 누르면 미완료 동영상이 남아 있는 동안 순서대로 계속 시청합니다.
+        {% endif %}
+      </p>
       <dialog id="watch-settings" class="w-[min(680px,calc(100vw-32px))] rounded-2xl border-0 p-0 shadow-2xl backdrop:bg-slate-900/45">
         <div class="p-6">
-          <h3 class="mb-4 text-lg font-semibold">다음 동영상 시청 설정</h3>
+          <h3 class="mb-4 text-lg font-semibold">연속 시청 설정</h3>
           {{ watch_form.as_p }}
           <div class="mt-4 flex justify-end">
             <button type="button" class="rounded-lg bg-slate-600 px-4 py-2.5 font-bold text-white" onclick="document.getElementById('watch-settings').close()">닫기</button>
@@ -139,4 +150,34 @@
     </table>
   </div>
 </section>
+<script>
+  const continuousWatchButton = document.getElementById("continuous-watch-button");
+  const continuousWatchStatus = document.getElementById("continuous-watch-status");
+
+  function setContinuousWatchState(isRunning, stopRequested) {
+    if (!continuousWatchButton || !continuousWatchStatus) return;
+    continuousWatchButton.textContent = isRunning ? "연속 시청 정지" : "연속 시청 시작";
+    continuousWatchButton.classList.toggle("bg-blue-700", !isRunning);
+    continuousWatchButton.classList.toggle("bg-red-700", isRunning);
+    continuousWatchStatus.textContent = isRunning
+      ? (stopRequested
+        ? "연속 시청 정지를 요청했습니다. 현재 동작이 정리되면 종료됩니다."
+        : "연속 시청이 실행 중입니다. 터미널의 [Watch] 로그에서 진행률을 확인할 수 있습니다.")
+      : "버튼을 누르면 미완료 동영상이 남아 있는 동안 순서대로 계속 시청합니다.";
+  }
+
+  async function refreshContinuousWatchStatus() {
+    try {
+      const response = await fetch("{% url 'sessions:status_api' %}", { cache: "no-store" });
+      if (!response.ok) return;
+      const data = await response.json();
+      const state = data.continuous_watch || {};
+      setContinuousWatchState(Boolean(state.running), Boolean(state.stop_requested));
+    } catch (_) {
+      // Status polling is best-effort; the form still works without it.
+    }
+  }
+
+  setInterval(refreshContinuousWatchStatus, 5000);
+</script>
 {% endblock %}

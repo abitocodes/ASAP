@@ -23,7 +23,7 @@ class SharePointSyncForm(forms.Form):
 
 class WatchForm(forms.Form):
     max_wait_minutes = forms.IntegerField(
-        label="최대 대기 시간(분)",
+        label="동영상당 최대 대기 시간(분)",
         min_value=1,
         initial=360,
         widget=forms.NumberInput(attrs={"class": FIELD_CLASS}),

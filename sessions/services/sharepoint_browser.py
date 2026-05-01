@@ -1,6 +1,6 @@
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlencode, unquote, urlparse, urlunparse
@@ -26,12 +26,20 @@ ANSI_COLORS = {
     "skip": "\033[90m",
     "delete": "\033[91m",
     "done": "\033[96m",
+    "watch": "\033[95m",
+    "progress": "\033[94m",
+    "error": "\033[91m",
 }
 
 
 def _log_sync(message, level="info"):
     color = ANSI_COLORS.get(level, ANSI_COLORS["info"])
     print(f"{color}[Sync] {message}{ANSI_RESET}", flush=True)
+
+
+def _log_watch(message, level="watch"):
+    color = ANSI_COLORS.get(level, ANSI_COLORS["watch"])
+    print(f"{color}[Watch] {message}{ANSI_RESET}", flush=True)
 
 
 @dataclass
@@ -67,6 +75,16 @@ class WatchResult:
     completed: bool
     screenshot_path: str = ""
     error: str = ""
+    stopped: bool = False
+
+
+@dataclass
+class WatchBatchResult:
+    attempted: int = 0
+    completed: int = 0
+    failed: int = 0
+    stopped: bool = False
+    results: list[WatchResult] = field(default_factory=list)
 
 
 def _settings():
@@ -755,6 +773,19 @@ def _click_play_if_needed(page):
         return False
 
 
+def _pause_media_for_screenshot(page):
+    try:
+        page.evaluate(
+            """() => {
+                const media = Array.from(document.querySelectorAll('video, audio'))[0];
+                if (media) media.pause();
+            }"""
+        )
+        return True
+    except Exception:
+        return False
+
+
 def _open_session_page(page, session):
     target_url = session.sharepoint_url or session.source_folder_url or _settings()["DEFAULT_SHAREPOINT_URL"]
     page.goto(target_url, wait_until="domcontentloaded")
@@ -772,73 +803,193 @@ def _open_session_page(page, session):
         raise RuntimeError(f"SharePoint에서 동영상을 찾지 못했습니다: {session.video_name or session.session_name}")
 
 
-def watch_next_uncompleted(max_wait_seconds=None):
-    session = (
+def _next_uncompleted_session():
+    return (
         Session.objects.filter(watch_completed=False)
         .exclude(status=Session.Status.NOT_FOUND)
         .order_by("-sharepoint_modified_at", "created_at")
         .first()
     )
+
+
+def watch_next_uncompleted(max_wait_seconds=None):
+    session = _next_uncompleted_session()
     if not session:
+        _log_watch("No pending videos found.", "done")
         return None
     return watch_session(session, max_wait_seconds=max_wait_seconds)
 
 
-def watch_session(session, max_wait_seconds=None):
+def watch_uncompleted_sequence(max_wait_seconds=None, max_sessions=None, stop_event=None):
     max_wait_seconds = max_wait_seconds or 60 * 60 * 6
-    completion_ratio = _settings()["WATCH_COMPLETION_RATIO"]
+    result = WatchBatchResult()
+    pending_count = Session.objects.filter(watch_completed=False).exclude(status=Session.Status.NOT_FOUND).count()
+    limit_label = max_sessions if max_sessions is not None else "until-empty"
+    _log_watch(f"Start continuous watch: pending={pending_count}, max_sessions={limit_label}", "watch")
+    if pending_count == 0:
+        _log_watch("No pending videos found.", "done")
+        return result
 
     with sync_playwright() as playwright:
         context = _launch_context(playwright)
         page = context.new_page()
         try:
-            _open_session_page(page, session)
-            session.mark_started()
-            _click_play_if_needed(page)
+            index = 1
+            while max_sessions is None or index <= max_sessions:
+                if stop_event and stop_event.is_set():
+                    result.stopped = True
+                    _log_watch("Continuous watch stop requested before opening next video.", "error")
+                    break
 
-            start = time.monotonic()
-            last_position = 0
-            duration = None
-            while time.monotonic() - start < max_wait_seconds:
-                state = _media_state(page)
-                if state is None:
-                    _click_play_if_needed(page)
-                    page.wait_for_timeout(3000)
+                session = _next_uncompleted_session()
+                if not session:
+                    _log_watch("All pending videos are completed.", "done")
+                    break
+
+                _log_watch(f"Queue item {index}: session={session.session_name} / video={session.video_name}", "watch")
+                item_result = _watch_session_on_page(page, session, max_wait_seconds=max_wait_seconds, stop_event=stop_event)
+                result.results.append(item_result)
+
+                if item_result.completed:
+                    result.attempted += 1
+                    result.completed += 1
+                    _log_watch(
+                        f"Completed item {index}: session={session.session_name} / "
+                        f"video={session.video_name} / screenshot={item_result.screenshot_path}",
+                        "done",
+                    )
+                    index += 1
                     continue
 
-                duration = state["duration"]
-                last_position = state["currentTime"]
-                session.last_watched_at = timezone.now()
-                session.duration_seconds = duration
-                session.progress_seconds = last_position
-                session.last_position_seconds = last_position
-                session.save(
-                    update_fields=[
-                        "last_watched_at",
-                        "duration_seconds",
-                        "progress_seconds",
-                        "last_position_seconds",
-                        "updated_at",
-                    ]
+                if item_result.stopped:
+                    result.stopped = True
+                    _log_watch(
+                        f"Continuous watch stopped: session={session.session_name} / video={session.video_name}",
+                        "error",
+                    )
+                    break
+
+                result.attempted += 1
+                result.failed += 1
+                _log_watch(
+                    f"Stop continuous watch after failure: session={session.session_name} / "
+                    f"video={session.video_name} / error={item_result.error}",
+                    "error",
                 )
-
-                if state["ended"] or (duration and last_position / duration >= completion_ratio):
-                    screenshot_path = _save_completion_screenshot(page, session)
-                    session.mark_completed(screenshot_path, duration_seconds=duration, position_seconds=last_position)
-                    return WatchResult(session_id=session.id, completed=True, screenshot_path=screenshot_path)
-
-                if state["paused"]:
-                    _click_play_if_needed(page)
-                page.wait_for_timeout(5000)
-
-            raise RuntimeError("제한 시간 안에 시청 완료를 감지하지 못했습니다.")
-        except Exception as exc:
-            session.status = Session.Status.ERROR
-            session.automation_error = str(exc)
-            session.save(update_fields=["status", "automation_error", "updated_at"])
-            return WatchResult(session_id=session.id, completed=False, error=str(exc))
+                break
         finally:
             context.close()
+
+    remaining_count = Session.objects.filter(watch_completed=False).exclude(status=Session.Status.NOT_FOUND).count()
+    _log_watch(
+        f"Continuous watch finished: attempted={result.attempted}, completed={result.completed}, "
+        f"failed={result.failed}, stopped={result.stopped}, remaining={remaining_count}",
+        "done" if result.failed == 0 and not result.stopped else "error",
+    )
+    return result
+
+
+def watch_session(session, max_wait_seconds=None):
+    max_wait_seconds = max_wait_seconds or 60 * 60 * 6
+    _log_watch(f"Start single watch: session={session.session_name} / video={session.video_name}", "watch")
+
+    with sync_playwright() as playwright:
+        context = _launch_context(playwright)
+        page = context.new_page()
+        try:
+            return _watch_session_on_page(page, session, max_wait_seconds=max_wait_seconds)
+        finally:
+            context.close()
+
+
+def _format_seconds(seconds):
+    seconds = int(seconds or 0)
+    hours, remainder = divmod(seconds, 3600)
+    minutes, secs = divmod(remainder, 60)
+    if hours:
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
+def _watch_session_on_page(page, session, max_wait_seconds, stop_event=None):
+    completion_ratio = _settings()["WATCH_COMPLETION_RATIO"]
+    try:
+        _log_watch(f"Open video page: session={session.session_name} / video={session.video_name}", "watch")
+        _open_session_page(page, session)
+        session.mark_started()
+        _log_watch(f"Marked started: id={session.id}", "progress")
+        _click_play_if_needed(page)
+
+        start = time.monotonic()
+        last_position = 0
+        duration = None
+        last_logged_percent = -1
+        last_logged_at = 0
+        while time.monotonic() - start < max_wait_seconds:
+            if stop_event and stop_event.is_set():
+                _log_watch("Stop requested; leaving current video without marking it completed.", "error")
+                session.status = Session.Status.PENDING
+                session.save(update_fields=["status", "updated_at"])
+                return WatchResult(session_id=session.id, completed=False, stopped=True)
+
+            state = _media_state(page)
+            if state is None:
+                _log_watch("Waiting for video player to appear.", "progress")
+                _click_play_if_needed(page)
+                page.wait_for_timeout(3000)
+                continue
+
+            duration = state["duration"]
+            last_position = state["currentTime"]
+            session.last_watched_at = timezone.now()
+            session.duration_seconds = duration
+            session.progress_seconds = last_position
+            session.last_position_seconds = last_position
+            session.save(
+                update_fields=[
+                    "last_watched_at",
+                    "duration_seconds",
+                    "progress_seconds",
+                    "last_position_seconds",
+                    "updated_at",
+                ]
+            )
+
+            percent = int((last_position / duration) * 100) if duration else 0
+            should_log_percent = percent >= last_logged_percent + 10
+            should_log_time = time.monotonic() - last_logged_at >= 60
+            if should_log_percent or should_log_time:
+                _log_watch(
+                    f"Progress: {percent}% ({_format_seconds(last_position)} / {_format_seconds(duration)}) "
+                    f"paused={state['paused']} ended={state['ended']}",
+                    "progress",
+                )
+                last_logged_percent = max(last_logged_percent, percent)
+                last_logged_at = time.monotonic()
+
+            if state["ended"] or (duration and last_position / duration >= completion_ratio):
+                _log_watch(
+                    f"Completion detected at {_format_seconds(last_position)} / {_format_seconds(duration)}. "
+                    "Saving screenshot before moving to the next video.",
+                    "done",
+                )
+                _pause_media_for_screenshot(page)
+                screenshot_path = _save_completion_screenshot(page, session)
+                session.mark_completed(screenshot_path, duration_seconds=duration, position_seconds=last_position)
+                return WatchResult(session_id=session.id, completed=True, screenshot_path=screenshot_path)
+
+            if state["paused"]:
+                _log_watch("Video is paused; trying to resume playback.", "progress")
+                _click_play_if_needed(page)
+            page.wait_for_timeout(5000)
+
+        raise RuntimeError("제한 시간 안에 시청 완료를 감지하지 못했습니다.")
+    except Exception as exc:
+        session.status = Session.Status.ERROR
+        session.automation_error = str(exc)
+        session.save(update_fields=["status", "automation_error", "updated_at"])
+        _log_watch(f"Watch failed: session={session.session_name} / video={session.video_name} / error={exc}", "error")
+        return WatchResult(session_id=session.id, completed=False, error=str(exc))
 
 
 def _save_completion_screenshot(page, session):

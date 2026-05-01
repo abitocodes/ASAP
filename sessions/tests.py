@@ -50,10 +50,10 @@ class DashboardTests(TestCase):
         self.assertContains(response, 'id="sync-settings"')
         self.assertContains(response, 'id="watch-settings"')
         self.assertContains(response, "동영상 목록 동기화")
-        self.assertContains(response, "다음 동영상 열고 시청")
+        self.assertContains(response, "연속 시청 시작")
         self.assertContains(response, "SharePoint 폴더 URL")
         self.assertContains(response, "로그인 대기 시간(분)")
-        self.assertContains(response, "최대 대기 시간(분)")
+        self.assertContains(response, "동영상당 최대 대기 시간(분)")
 
     def test_dashboard_shows_disabled_completed_action_for_completed_session(self):
         Session.objects.create(
@@ -105,6 +105,30 @@ class InitialSessionDataTests(TestCase):
     def test_initial_session_names_are_available_for_seed_command(self):
         self.assertEqual(len(INITIAL_SESSIONS), 23)
         self.assertIn("02 April - Launch", INITIAL_SESSIONS)
+
+
+class WatchViewTests(TestCase):
+    def test_watch_next_starts_continuous_sequence_without_video_count_limit(self):
+        Session.objects.create(session_name="Pending Session", video_name="Pending Video.mp4")
+
+        with patch("sessions.views._continuous_watch_is_running", return_value=False), patch(
+            "sessions.views._start_continuous_watch",
+            return_value=True,
+        ) as start_watch:
+            response = self.client.post(reverse("sessions:watch_next"), {"max_wait_minutes": "360"})
+
+        self.assertEqual(response.status_code, 302)
+        start_watch.assert_called_once_with(max_wait_seconds=360 * 60)
+
+    def test_watch_next_requests_stop_when_continuous_watch_is_running(self):
+        with patch("sessions.views._continuous_watch_is_running", return_value=True), patch(
+            "sessions.views._request_continuous_watch_stop",
+            return_value=True,
+        ) as request_stop:
+            response = self.client.post(reverse("sessions:watch_next"), {"max_wait_minutes": "360"})
+
+        self.assertEqual(response.status_code, 302)
+        request_stop.assert_called_once_with()
 
 
 class SharePointDateParseTests(TestCase):
