@@ -1,109 +1,131 @@
 {% extends "sessions/base.html" %}
 
 {% block content %}
-<section class="cards">
-  <article class="card">
-    <span class="label">전체</span>
-    <strong>{{ total_count }}</strong>
+<section class="mb-5 grid grid-cols-4 gap-2 md:gap-4">
+  <article class="rounded-xl border border-slate-200 bg-white p-3 shadow-sm md:p-5">
+    <span class="mb-1 block text-slate-500">전체</span>
+    <strong class="text-2xl md:text-4xl">{{ total_count }}</strong>
   </article>
-  <article class="card complete">
-    <span class="label">완료</span>
-    <strong>{{ completed_count }}</strong>
+  <article class="rounded-xl border border-slate-200 bg-white p-3 shadow-sm md:p-5">
+    <span class="mb-1 block text-slate-500">완료</span>
+    <strong class="text-2xl text-emerald-700 md:text-4xl">{{ completed_count }}</strong>
   </article>
-  <article class="card pending">
-    <span class="label">미완료</span>
-    <strong>{{ pending_count }}</strong>
+  <article class="rounded-xl border border-slate-200 bg-white p-3 shadow-sm md:p-5">
+    <span class="mb-1 block text-slate-500">미완료</span>
+    <strong class="text-2xl text-amber-700 md:text-4xl">{{ pending_count }}</strong>
   </article>
-  <article class="card error">
-    <span class="label">오류</span>
-    <strong>{{ error_count }}</strong>
+  <article class="rounded-xl border border-slate-200 bg-white p-3 shadow-sm md:p-5">
+    <span class="mb-1 block text-slate-500">오류</span>
+    <strong class="text-2xl text-red-700 md:text-4xl">{{ error_count }}</strong>
   </article>
 </section>
 
-<section class="panel">
-  <h2>동기화 및 자동화</h2>
-  <div class="actions">
-    <form method="post" action="{% url 'sessions:sync_sharepoint' %}">
+<section class="mb-5 rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
+  <h2 class="mb-4 text-2xl font-bold">동기화 및 자동화</h2>
+  <div class="grid grid-cols-1 gap-5 lg:grid-cols-2">
+    <form method="post" action="{% url 'sessions:sync_sharepoint' %}" id="sync-form">
       {% csrf_token %}
-      <h3>SharePoint 동기화</h3>
-      {{ sync_form.as_p }}
-      <button type="submit">동영상 목록 동기화</button>
+      <h3 class="mb-3 text-lg font-semibold">SharePoint 동기화</h3>
+      <div class="flex items-center gap-2.5">
+        <button type="button" class="inline-flex h-11 w-11 flex-none items-center justify-center rounded-lg bg-slate-600 p-0 font-bold text-white" onclick="document.getElementById('sync-settings').showModal()" aria-label="SharePoint 동기화 설정">⚙</button>
+        <button type="submit" class="min-h-11 w-full flex-1 rounded-lg bg-blue-700 px-4 py-2.5 font-bold text-white">동영상 목록 동기화</button>
+      </div>
+      <dialog id="sync-settings" class="w-[min(680px,calc(100vw-32px))] rounded-2xl border-0 p-0 shadow-2xl backdrop:bg-slate-900/45">
+        <div class="p-6">
+          <h3 class="mb-4 text-lg font-semibold">SharePoint 동기화 설정</h3>
+          {{ sync_form.as_p }}
+          <div class="mt-4 flex justify-end">
+            <button type="button" class="rounded-lg bg-slate-600 px-4 py-2.5 font-bold text-white" onclick="document.getElementById('sync-settings').close()">닫기</button>
+          </div>
+        </div>
+      </dialog>
     </form>
 
-    <form method="post" action="{% url 'sessions:watch_next' %}">
+    <form method="post" action="{% url 'sessions:watch_next' %}" id="watch-form">
       {% csrf_token %}
-      <h3>다음 미완료 동영상 시청</h3>
-      {{ watch_form.as_p }}
-      <button type="submit">다음 동영상 열고 시청</button>
+      <h3 class="mb-3 text-lg font-semibold">다음 미완료 동영상 시청</h3>
+      <div class="flex items-center gap-2.5">
+        <button type="button" class="inline-flex h-11 w-11 flex-none items-center justify-center rounded-lg bg-slate-600 p-0 font-bold text-white" onclick="document.getElementById('watch-settings').showModal()" aria-label="다음 동영상 시청 설정">⚙</button>
+        <button type="submit" class="min-h-11 w-full flex-1 rounded-lg bg-blue-700 px-4 py-2.5 font-bold text-white">다음 동영상 열고 시청</button>
+      </div>
+      <dialog id="watch-settings" class="w-[min(680px,calc(100vw-32px))] rounded-2xl border-0 p-0 shadow-2xl backdrop:bg-slate-900/45">
+        <div class="p-6">
+          <h3 class="mb-4 text-lg font-semibold">다음 동영상 시청 설정</h3>
+          {{ watch_form.as_p }}
+          <div class="mt-4 flex justify-end">
+            <button type="button" class="rounded-lg bg-slate-600 px-4 py-2.5 font-bold text-white" onclick="document.getElementById('watch-settings').close()">닫기</button>
+          </div>
+        </div>
+      </dialog>
     </form>
   </div>
 </section>
 
-<section class="panel">
-  <h2>세션 목록</h2>
-  <p class="hint">이 화면은 SQLite 데이터베이스의 시청 상태만 표시합니다.</p>
-  <div class="table-wrap">
-    <table>
+<section class="mb-5 rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
+  <h2 class="mb-4 text-2xl font-bold">세션 목록</h2>
+  <p class="mb-4 text-slate-500">이 화면은 SQLite 데이터베이스의 시청 상태만 표시합니다.</p>
+  <div class="overflow-x-auto">
+    <table class="w-[1900px] table-fixed border-collapse">
       <thead>
         <tr>
-          <th>상태</th>
-          <th>세션 이름</th>
-          <th>SharePoint 수정일</th>
-          <th>동영상 이름</th>
-          <th>시청 시작</th>
-          <th>시청 완료</th>
-          <th>마지막 시청</th>
-          <th>완료 시각</th>
-          <th>스크린샷</th>
-          <th>작업</th>
+          <th class="border-b border-slate-200 p-2.5 text-left text-sm text-slate-500 whitespace-nowrap">상태</th>
+          <th class="border-b border-slate-200 p-2.5 text-left text-sm text-slate-500 whitespace-nowrap">세션 이름</th>
+          <th class="border-b border-slate-200 p-2.5 text-left text-sm text-slate-500 whitespace-nowrap">수정일</th>
+          <th class="border-b border-slate-200 p-2.5 text-left text-sm text-slate-500 whitespace-nowrap">동영상 이름</th>
+          <th class="border-b border-slate-200 p-2.5 text-left text-sm text-slate-500 whitespace-nowrap">시청 시작</th>
+          <th class="border-b border-slate-200 p-2.5 text-left text-sm text-slate-500 whitespace-nowrap">시청 완료</th>
+          <th class="border-b border-slate-200 p-2.5 text-left text-sm text-slate-500 whitespace-nowrap">마지막 시청</th>
+          <th class="border-b border-slate-200 p-2.5 text-left text-sm text-slate-500 whitespace-nowrap">완료 시각</th>
+          <th class="border-b border-slate-200 p-2.5 text-left text-sm text-slate-500 whitespace-nowrap">스크린샷</th>
+          <th class="border-b border-slate-200 p-2.5 text-left text-sm text-slate-500 whitespace-nowrap">작업</th>
         </tr>
       </thead>
       <tbody>
         {% for session in sessions %}
           <tr class="row-{{ session.status }}">
-            <td><span class="badge">{{ session.get_status_display }}</span></td>
-            <td>{{ session.session_name }}</td>
-            <td>{{ session.sharepoint_modified_at|default:"-" }}</td>
-            <td>
+            <td class="border-b border-slate-200 p-2.5 align-top whitespace-nowrap"><span class="inline-block rounded-full bg-emerald-100 px-2.5 py-1 text-emerald-800 {% if session.status == 'error' %}bg-red-100 text-red-800{% elif session.status != 'completed' %}bg-indigo-50 text-slate-700{% endif %}">{{ session.get_status_display }}</span></td>
+            <td class="border-b border-slate-200 p-2.5 align-top whitespace-nowrap max-w-[56ch] min-w-[56ch]"><span class="block max-w-[56ch] overflow-hidden text-ellipsis whitespace-nowrap" title="{{ session.session_name }}">{{ session.session_name }}</span></td>
+            <td class="border-b border-slate-200 p-2.5 align-top whitespace-nowrap min-w-[8ch]">{{ session.sharepoint_modified_at|date:"y-m-d"|default:"-" }}</td>
+            <td class="border-b border-slate-200 p-2.5 align-top whitespace-nowrap max-w-[56ch] min-w-[56ch]">
               {% if session.sharepoint_url %}
-                <a href="{{ session.sharepoint_url }}" target="_blank" rel="noreferrer">{{ session.video_name }}</a>
+                <a class="block max-w-[56ch] overflow-hidden text-ellipsis whitespace-nowrap text-blue-700 underline" href="{{ session.sharepoint_url }}" target="_blank" rel="noreferrer" title="{{ session.video_name }}">{{ session.video_name }}</a>
               {% else %}
-                {{ session.video_name }}
+                <span class="block max-w-[56ch] overflow-hidden text-ellipsis whitespace-nowrap" title="{{ session.video_name }}">{{ session.video_name }}</span>
               {% endif %}
             </td>
-            <td>{{ session.watch_started|yesno:"예,아니오" }}</td>
-            <td>{{ session.watch_completed|yesno:"예,아니오" }}</td>
-            <td>{{ session.last_watched_at|default:"-" }}</td>
-            <td>{{ session.completed_at|default:"-" }}</td>
-            <td>
+            <td class="border-b border-slate-200 p-2.5 align-top whitespace-nowrap">{{ session.watch_started|yesno:"예,아니오" }}</td>
+            <td class="border-b border-slate-200 p-2.5 align-top whitespace-nowrap">{{ session.watch_completed|yesno:"예,아니오" }}</td>
+            <td class="border-b border-slate-200 p-2.5 align-top whitespace-nowrap">{{ session.last_watched_at|default:"-" }}</td>
+            <td class="border-b border-slate-200 p-2.5 align-top whitespace-nowrap">{{ session.completed_at|default:"-" }}</td>
+            <td class="border-b border-slate-200 p-2.5 align-top whitespace-nowrap">
               {% if session.completion_screenshot_path %}
-                <a href="/media/{{ session.completion_screenshot_path }}" target="_blank">보기</a>
+                <a class="text-blue-700 underline" href="/media/{{ session.completion_screenshot_path }}" target="_blank">보기</a>
               {% else %}
                 -
               {% endif %}
             </td>
-            <td class="inline-actions">
+            <td class="flex min-w-[150px] gap-2 whitespace-nowrap border-b border-slate-200 p-2.5 align-top">
               {% if not session.watch_completed %}
                 <form method="post" action="{% url 'sessions:watch_one' session.pk %}">
                   {% csrf_token %}
                   <input type="hidden" name="max_wait_minutes" value="360">
-                  <button type="submit">시청</button>
+                  <button type="submit" class="min-w-[72px] rounded-lg bg-blue-700 px-4 py-2.5 font-bold text-white whitespace-nowrap">시청</button>
                 </form>
               {% endif %}
               <form method="post" action="{% url 'sessions:mark_not_found' session.pk %}">
                 {% csrf_token %}
-                <button type="submit" class="secondary">파일 없음</button>
+                <button type="submit" class="min-w-[72px] rounded-lg bg-slate-600 px-4 py-2.5 font-bold text-white whitespace-nowrap">파일 없음</button>
               </form>
             </td>
           </tr>
           {% if session.automation_error %}
-            <tr class="error-detail">
-              <td colspan="10">{{ session.automation_error }}</td>
+            <tr>
+              <td colspan="10" class="border-b border-slate-200 bg-red-100 p-2.5 text-red-800">{{ session.automation_error }}</td>
             </tr>
           {% endif %}
         {% empty %}
           <tr>
-            <td colspan="10">아직 등록된 세션이 없습니다. SharePoint 동기화 또는 초기 데이터 삽입 명령을 실행해 주세요.</td>
+            <td colspan="10" class="border-b border-slate-200 p-2.5">아직 등록된 세션이 없습니다. SharePoint 동기화 또는 초기 데이터 삽입 명령을 실행해 주세요.</td>
           </tr>
         {% endfor %}
       </tbody>

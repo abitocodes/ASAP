@@ -1,4 +1,5 @@
 from datetime import datetime
+from unittest.mock import patch
 
 from django.test import TestCase
 from django.urls import reverse
@@ -7,11 +8,13 @@ from django.utils import timezone
 from sessions.models import Session
 from sessions.seed_data import INITIAL_SESSIONS
 from sessions.services.sharepoint_browser import (
+    SharePointFile,
     _child_sharepoint_url,
     _entries_to_files_and_folders,
     _matching_known_session_name,
     _normalize_text,
     _parse_sharepoint_modified_at,
+    sync_sharepoint_folder,
 )
 
 
@@ -24,6 +27,33 @@ class DashboardTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "Session A")
         self.assertContains(response, "SQLite 데이터베이스의 시청 상태")
+
+    def test_dashboard_uses_single_line_name_truncation_and_formats_modified_date(self):
+        Session.objects.create(
+            session_name="A very long session name that should be truncated in the table",
+            video_name="A very long video name that should also be truncated.mp4",
+            sharepoint_modified_at=timezone.make_aware(datetime(2026, 12, 1, 15, 30)),
+        )
+
+        response = self.client.get(reverse("sessions:dashboard"))
+
+        self.assertContains(response, "수정일")
+        self.assertContains(response, "26-12-01")
+        self.assertNotContains(response, "2026년")
+        self.assertContains(response, "text-ellipsis")
+        self.assertContains(response, "A very long session name that should be truncated in the table")
+        self.assertContains(response, "A very long video name that should also be truncated.mp4")
+
+    def test_dashboard_uses_settings_dialogs_for_action_forms(self):
+        response = self.client.get(reverse("sessions:dashboard"))
+
+        self.assertContains(response, 'id="sync-settings"')
+        self.assertContains(response, 'id="watch-settings"')
+        self.assertContains(response, "동영상 목록 동기화")
+        self.assertContains(response, "다음 동영상 열고 시청")
+        self.assertContains(response, "SharePoint 폴더 URL")
+        self.assertContains(response, "로그인 대기 시간(분)")
+        self.assertContains(response, "최대 대기 시간(분)")
 
     def test_dashboard_orders_sessions_by_sharepoint_modified_at_desc(self):
         older = Session.objects.create(
@@ -161,3 +191,56 @@ class SharePointEntryExtractionTests(TestCase):
         self.assertEqual(files, [])
         self.assertEqual(len(folders), 1)
         self.assertEqual(folders[0].session_name, "From theory to praxis - Developing a unique business idea")
+
+    def test_known_session_folder_is_traversed_not_treated_as_video(self):
+        files, folders = _entries_to_files_and_folders(
+            [
+                {
+                    "text": "Week 1",
+                    "href": "",
+                    "rowText": "Week 1\\n2025년 5월 8일\\n3개 항목",
+                    "modifiedText": "2025년 5월 8일",
+                }
+            ],
+            known_session_names={_normalize_text("Week 1"): "Week 1"},
+            current_folder_url="https://example.sharepoint.com/personal/user/_layouts/15/onedrive.aspx?id=%2Fpersonal%2Fuser%2FDocuments%2FRecordings",
+            parent_name="",
+            root_url="https://example.sharepoint.com/root",
+        )
+
+        self.assertEqual(files, [])
+        self.assertEqual(len(folders), 1)
+        self.assertEqual(folders[0].session_name, "Week 1")
+
+
+class SharePointSyncTests(TestCase):
+    def test_real_videos_replace_unwatched_placeholder_session(self):
+        Session.objects.create(session_name="Week 1", video_name="Week 1")
+
+        with patch(
+            "sessions.services.sharepoint_browser.collect_sharepoint_files",
+            return_value=[
+                SharePointFile(
+                    name="08 May recording.mp4",
+                    url="https://example.sharepoint.com/08-may.mp4",
+                    parent_name="Week 1",
+                    folder_url="https://example.sharepoint.com/week-1/08-may",
+                ),
+                SharePointFile(
+                    name="07 May recording.mp4",
+                    url="https://example.sharepoint.com/07-may.mp4",
+                    parent_name="Week 1",
+                    folder_url="https://example.sharepoint.com/week-1/07-may",
+                ),
+                SharePointFile(
+                    name="06 May recording.mp4",
+                    url="https://example.sharepoint.com/06-may.mp4",
+                    parent_name="Week 1",
+                    folder_url="https://example.sharepoint.com/week-1/06-may",
+                ),
+            ],
+        ):
+            sync_sharepoint_folder("https://example.sharepoint.com/root")
+
+        self.assertFalse(Session.objects.filter(session_name="Week 1", video_name="Week 1").exists())
+        self.assertEqual(Session.objects.filter(session_name="Week 1").count(), 3)

@@ -493,23 +493,6 @@ def _entries_to_files_and_folders(entries, known_session_names, current_folder_u
             )
             continue
 
-        if matched_known_session:
-            key = (name.lower(), href or current_folder_url, parent_name)
-            if key in seen_files:
-                continue
-            seen_files.add(key)
-            files.append(
-                SharePointFile(
-                    name=name,
-                    url=href or current_folder_url,
-                    file_id=_file_id_from_url(href or name),
-                    modified_at=modified_at,
-                    parent_name=parent_name,
-                    folder_url=current_folder_url,
-                )
-            )
-            continue
-
         if _is_probable_folder_entry(entry, root_url):
             folder_url = href or _child_sharepoint_url(current_folder_url, name)
             if not folder_url:
@@ -523,7 +506,24 @@ def _entries_to_files_and_folders(entries, known_session_names, current_folder_u
                     name=name,
                     url=folder_url,
                     modified_at=modified_at,
-                    session_name=parent_name or name,
+                    session_name=parent_name or matched_known_session or name,
+                )
+            )
+            continue
+
+        if matched_known_session:
+            key = (name.lower(), href or current_folder_url, parent_name)
+            if key in seen_files:
+                continue
+            seen_files.add(key)
+            files.append(
+                SharePointFile(
+                    name=name,
+                    url=href or current_folder_url,
+                    file_id=_file_id_from_url(href or name),
+                    modified_at=modified_at,
+                    parent_name=parent_name,
+                    folder_url=current_folder_url,
                 )
             )
 
@@ -613,6 +613,18 @@ def sync_sharepoint_folder(folder_url, wait_seconds=600):
     )
     result = SyncResult()
     now = timezone.now()
+    parents_with_real_videos = {
+        file.parent_name
+        for file in files
+        if file.parent_name and _is_video_name(file.name)
+    }
+    if parents_with_real_videos:
+        Session.objects.filter(
+            session_name__in=parents_with_real_videos,
+            video_name__in=parents_with_real_videos,
+            watch_started=False,
+            watch_completed=False,
+        ).delete()
 
     for file in files:
         session = (

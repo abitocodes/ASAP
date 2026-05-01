@@ -1,22 +1,21 @@
-{% load static %}
 <!doctype html>
 <html lang="ko">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ASAP 시청 관리</title>
-  <link rel="stylesheet" href="{% static 'sessions/styles.css' %}">
+  <script src="https://cdn.tailwindcss.com"></script>
 </head>
-<body>
-  <header class="topbar">
-    <h1>ASAP 시청 관리</h1>
-    <p>SharePoint 동영상과 시청 상태를 SQLite로 관리합니다.</p>
+<body class="m-0 bg-slate-50 text-slate-900 font-sans">
+  <header class="bg-slate-900 px-9 py-7 text-white">
+    <h1 class="mb-2 text-3xl font-bold">ASAP 시청 관리</h1>
+    <p class="m-0 text-slate-300">SharePoint 동영상과 시청 상태를 SQLite로 관리합니다.</p>
   </header>
-  <main class="container">
+  <main class="px-9 py-6 pb-12">
     {% if messages %}
-      <section class="messages">
+      <section class="mb-4">
         {% for message in messages %}
-          <div class="message {{ message.tags }}">{{ message }}</div>
+          <div class="mb-2 rounded-lg p-3 {% if message.tags == 'success' %}bg-emerald-100 text-emerald-800{% elif message.tags == 'error' %}bg-red-100 text-red-800{% elif message.tags == 'warning' %}bg-amber-100 text-amber-800{% else %}bg-sky-100 text-sky-800{% endif %}">{{ message }}</div>
         {% endfor %}
       </section>
     {% endif %}

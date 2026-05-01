@@ -18,7 +18,7 @@ Playwright 브라우저가 없다면 한 번만 설치합니다.
 .\.venv\Scripts\python -m playwright install chromium
 ```
 
-SharePoint는 사용자가 직접 Microsoft 로그인을 완료한 visible 브라우저 세션을 재사용합니다. 처음 동기화 또는 시청 자동화를 실행하면 Chromium 창이 열리고, 필요한 경우 그 창에서 로그인하면 됩니다.
+SharePoint 동기화와 동영상 시청 자동화는 사용자가 직접 Microsoft 로그인을 완료한 visible 브라우저 세션을 재사용합니다. 처음 동기화 또는 시청 자동화를 실행하면 Chromium 창이 열리고, 필요한 경우 그 창에서 로그인하면 됩니다.
 
 ## 관리 명령
 
