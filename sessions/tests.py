@@ -55,6 +55,34 @@ class DashboardTests(TestCase):
         self.assertContains(response, "로그인 대기 시간(분)")
         self.assertContains(response, "최대 대기 시간(분)")
 
+    def test_dashboard_shows_disabled_completed_action_for_completed_session(self):
+        Session.objects.create(
+            session_name="Completed Session",
+            video_name="Completed Video.mp4",
+            watch_started=True,
+            watch_completed=True,
+            status=Session.Status.COMPLETED,
+            completion_screenshot_path="watch_screenshots/completed.png",
+        )
+
+        response = self.client.get(reverse("sessions:dashboard"))
+
+        self.assertContains(response, "보기")
+        self.assertContains(response, 'id="screenshot-')
+        self.assertContains(response, '<dialog id="screenshot-', html=False)
+        self.assertContains(response, 'src="/media/watch_screenshots/completed.png"')
+        self.assertNotContains(response, 'target="_blank"')
+        self.assertContains(response, "disabled>완료</button>", html=False)
+        self.assertNotContains(response, "파일 없음")
+
+    def test_dashboard_shows_watch_action_for_pending_session(self):
+        Session.objects.create(session_name="Pending Session", video_name="Pending Video.mp4")
+
+        response = self.client.get(reverse("sessions:dashboard"))
+
+        self.assertContains(response, "시청")
+        self.assertNotContains(response, "파일 없음")
+
     def test_dashboard_orders_sessions_by_sharepoint_modified_at_desc(self):
         older = Session.objects.create(
             session_name="Older",
