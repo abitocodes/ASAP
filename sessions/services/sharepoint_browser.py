@@ -3,7 +3,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, quote, urlencode, unquote, urlparse, urlunparse
 
 from django.conf import settings
 from django.utils import timezone
@@ -24,6 +24,17 @@ class SharePointFile:
     file_id: str = ""
     size: int | None = None
     modified_at: datetime | None = None
+    parent_name: str = ""
+    folder_url: str = ""
+
+
+@dataclass
+class SharePointFolder:
+    name: str
+    url: str
+    modified_at: datetime | None = None
+    session_name: str = ""
+    depth: int = 0
 
 
 @dataclass
@@ -58,6 +69,30 @@ def _file_id_from_url(url):
     return unquote(parsed.query or parsed.path)
 
 
+def _child_sharepoint_url(parent_url, child_name):
+    if not parent_url or not child_name:
+        return ""
+    parsed = urlparse(parent_url)
+    query = parse_qs(parsed.query, keep_blank_values=True)
+    current_id = query.get("id", [""])[0]
+    if not current_id:
+        return ""
+    child_id = f"{unquote(current_id).rstrip('/')}/{child_name}"
+    query["id"] = [child_id]
+    encoded_query = urlencode(query, doseq=True, quote_via=quote)
+    return urlunparse(parsed._replace(query=encoded_query))
+
+
+def _same_site_url(url, root_url):
+    if not url:
+        return False
+    parsed = urlparse(url)
+    root = urlparse(root_url)
+    if parsed.scheme not in {"http", "https"}:
+        return False
+    return parsed.netloc.lower() == root.netloc.lower()
+
+
 def _normalize_text(value):
     text = (value or "").lower()
     text = text.replace("&", " and ")
@@ -76,6 +111,40 @@ def _matching_known_session_name(text, known_session_names):
         if normalized_name in normalized or normalized in normalized_name:
             return original_name
     return ""
+
+
+def _is_probable_folder_entry(entry, root_url):
+    name = (entry.get("text") or "").strip()
+    href = (entry.get("href") or "").strip()
+    if not name:
+        return False
+    if _is_video_name(name):
+        return False
+    if href and not _same_site_url(href, root_url):
+        return False
+    normalized = _normalize_text(name)
+    ignored_names = {
+        "download",
+        "edit",
+        "excel",
+        "file",
+        "files",
+        "home",
+        "modified",
+        "my files",
+        "name",
+        "new",
+        "open",
+        "share",
+        "sort",
+        "sync",
+        "upload",
+    }
+    if not normalized or normalized in ignored_names:
+        return False
+    if len(normalized) < 3:
+        return False
+    return True
 
 
 def _parse_sharepoint_modified_at(text):
@@ -185,6 +254,27 @@ def _extract_sharepoint_entries(page):
             ];
             const rows = Array.from(document.querySelectorAll(rowSelectors.join(',')));
             const getText = el => (el?.innerText || el?.textContent || '').trim();
+            const getNameText = row => {
+                const selectors = [
+                    '[data-automation-key="name"]',
+                    '[data-automation-key="Name"]',
+                    '[data-automationid="FieldRenderer-name"]',
+                    '[data-automationid="FieldRenderer-name-title"]',
+                    '[role="gridcell"]',
+                    'td'
+                ];
+                for (const selector of selectors) {
+                    const el = row.querySelector(selector);
+                    const text = getText(el);
+                    if (text) return text.split('\\n').map(part => part.trim()).filter(Boolean)[0] || text;
+                }
+                const rowText = getText(row);
+                return rowText.split('\\n').map(part => part.trim()).filter(Boolean)[0] || '';
+            };
+            const getPrimaryHref = row => {
+                const link = row.querySelector('a[href]');
+                return link?.href || '';
+            };
             const getModifiedText = row => {
                 const selectors = [
                     '[data-automation-key*="Modified" i]',
@@ -207,9 +297,11 @@ def _extract_sharepoint_entries(page):
             };
             const entries = [];
             for (const row of rows) {
+                const nameText = getNameText(row);
+                const primaryHref = getPrimaryHref(row);
                 const rowEntry = {
-                    text: '',
-                    href: '',
+                    text: nameText,
+                    href: primaryHref,
                     rowText: getText(row),
                     modifiedText: getModifiedText(row)
                 };
@@ -323,14 +415,10 @@ def _scroll_sharepoint_list(page):
 
 def _collect_entries_with_scrolling(page, initial_entries, known_session_names):
     entries = list(initial_entries)
-    total_known = len(known_session_names)
     unchanged_steps = 0
     previous_matched = _matched_session_names(entries, known_session_names)
 
     for _ in range(80):
-        if total_known and len(previous_matched) >= total_known:
-            break
-
         scroll_state = _scroll_sharepoint_list(page)
         page.wait_for_timeout(1200)
         try:
@@ -352,6 +440,94 @@ def _collect_entries_with_scrolling(page, initial_entries, known_session_names):
             break
 
     return entries
+
+
+def _entry_modified_at(entry):
+    return _parse_sharepoint_modified_at(
+        " ".join(
+            [
+                entry.get("modifiedText", ""),
+                entry.get("rowText", ""),
+            ]
+        )
+    )
+
+
+def _entries_to_files_and_folders(entries, known_session_names, current_folder_url, parent_name, root_url):
+    files = []
+    folders = []
+    seen_files = set()
+    seen_folders = set()
+
+    for entry in entries:
+        name = entry.get("text", "").strip()
+        href = entry.get("href", "").strip()
+        if not name and href:
+            name = unquote(Path(urlparse(href).path).name)
+
+        row_text = entry.get("rowText", "")
+        matched_known_session = _matching_known_session_name(
+            " ".join([name, row_text]),
+            known_session_names,
+        )
+        if matched_known_session and (not name or not _is_video_name(name)):
+            name = matched_known_session
+        if not name:
+            continue
+
+        modified_at = _entry_modified_at(entry)
+        if _is_video_name(name):
+            key = (name.lower(), href or current_folder_url, parent_name)
+            if key in seen_files:
+                continue
+            seen_files.add(key)
+            files.append(
+                SharePointFile(
+                    name=name,
+                    url=href or current_folder_url,
+                    file_id=_file_id_from_url(href or name),
+                    modified_at=modified_at,
+                    parent_name=parent_name,
+                    folder_url=current_folder_url,
+                )
+            )
+            continue
+
+        if matched_known_session:
+            key = (name.lower(), href or current_folder_url, parent_name)
+            if key in seen_files:
+                continue
+            seen_files.add(key)
+            files.append(
+                SharePointFile(
+                    name=name,
+                    url=href or current_folder_url,
+                    file_id=_file_id_from_url(href or name),
+                    modified_at=modified_at,
+                    parent_name=parent_name,
+                    folder_url=current_folder_url,
+                )
+            )
+            continue
+
+        if _is_probable_folder_entry(entry, root_url):
+            folder_url = href or _child_sharepoint_url(current_folder_url, name)
+            if not folder_url:
+                continue
+            folder_key = folder_url.lower()
+            if folder_key in seen_folders:
+                continue
+            seen_folders.add(folder_key)
+            folders.append(
+                SharePointFolder(
+                    name=name,
+                    url=folder_url,
+                    modified_at=modified_at,
+                    session_name=parent_name or name,
+                )
+            )
+
+    return files, folders
 
 
 def _wait_for_sharepoint_entries(page, wait_seconds, known_session_names):
@@ -381,45 +557,45 @@ def collect_sharepoint_files(folder_url, wait_seconds=600, known_session_names=N
     with sync_playwright() as playwright:
         context = _launch_context(playwright)
         page = context.new_page()
-        page.goto(folder_url, wait_until="domcontentloaded")
-        entries = _wait_for_sharepoint_entries(page, wait_seconds, known_session_names)
-        entries = _collect_entries_with_scrolling(page, entries, known_session_names)
         files = []
-        seen = set()
-        for entry in entries:
-            name = entry.get("text", "").strip()
-            href = entry.get("href", "").strip()
-            if not name and href:
-                name = unquote(Path(urlparse(href).path).name)
-            row_text = entry.get("rowText", "")
-            matched_known_session = _matching_known_session_name(
-                " ".join([name, row_text]),
+        seen_file_keys = set()
+        visited_folders = set()
+        queue = [SharePointFolder(name="", url=folder_url, session_name="", depth=0)]
+        max_folders = 150
+
+        while queue and len(visited_folders) < max_folders:
+            folder = queue.pop(0)
+            folder_key = folder.url.lower()
+            if folder_key in visited_folders:
+                continue
+            visited_folders.add(folder_key)
+
+            current_wait_seconds = wait_seconds if not folder.name else min(wait_seconds, 30)
+            current_session_name = folder.session_name or folder.name
+            page.goto(folder.url, wait_until="domcontentloaded")
+            entries = _wait_for_sharepoint_entries(page, current_wait_seconds, known_session_names)
+            entries = _collect_entries_with_scrolling(page, entries, known_session_names)
+            folder_files, child_folders = _entries_to_files_and_folders(
+                entries,
                 known_session_names,
+                current_folder_url=folder.url,
+                parent_name=current_session_name,
+                root_url=folder_url,
             )
-            if matched_known_session and (not name or not _is_video_name(name)):
-                name = matched_known_session
-            if not name:
-                continue
-            key = (name.lower(), href)
-            if key in seen:
-                continue
-            seen.add(key)
-            modified_at = _parse_sharepoint_modified_at(
-                " ".join(
-                    [
-                        entry.get("modifiedText", ""),
-                        entry.get("rowText", ""),
-                    ]
-                )
-            )
-            files.append(
-                SharePointFile(
-                    name=name,
-                    url=href or folder_url,
-                    file_id=_file_id_from_url(href or name),
-                    modified_at=modified_at,
-                )
-            )
+
+            for file in folder_files:
+                key = (file.name.lower(), file.url.lower(), file.parent_name.lower())
+                if key in seen_file_keys:
+                    continue
+                seen_file_keys.add(key)
+                files.append(file)
+
+            for child_folder in child_folders:
+                child_key = child_folder.url.lower()
+                if child_key not in visited_folders:
+                    child_folder.session_name = current_session_name or child_folder.name
+                    child_folder.depth = folder.depth + 1
+                    queue.append(child_folder)
 
         context.close()
         return files
@@ -451,7 +627,7 @@ def sync_sharepoint_folder(folder_url, wait_seconds=600):
             "video_name": file.name,
             "sharepoint_url": file.url,
             "source_file_id": file.file_id,
-            "source_folder_url": folder_url,
+            "source_folder_url": file.folder_url or folder_url,
             "sharepoint_modified_at": file.modified_at,
             "file_size": file.size,
             "synced_from_sharepoint_at": now,
@@ -463,7 +639,7 @@ def sync_sharepoint_folder(folder_url, wait_seconds=600):
             result.updated += 1
         else:
             Session.objects.create(
-                session_name=Path(file.name).stem,
+                session_name=file.parent_name or Path(file.name).stem,
                 status=Session.Status.PENDING,
                 **defaults,
             )

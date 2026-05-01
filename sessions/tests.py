@@ -6,7 +6,13 @@ from django.utils import timezone
 
 from sessions.models import Session
 from sessions.seed_data import INITIAL_SESSIONS
-from sessions.services.sharepoint_browser import _matching_known_session_name, _parse_sharepoint_modified_at, _normalize_text
+from sessions.services.sharepoint_browser import (
+    _child_sharepoint_url,
+    _entries_to_files_and_folders,
+    _matching_known_session_name,
+    _normalize_text,
+    _parse_sharepoint_modified_at,
+)
 
 
 class DashboardTests(TestCase):
@@ -62,3 +68,96 @@ class SharePointDateParseTests(TestCase):
         )
 
         self.assertEqual(matched, session_name)
+
+
+class SharePointEntryExtractionTests(TestCase):
+    def test_unknown_folder_is_traversal_candidate(self):
+        files, folders = _entries_to_files_and_folders(
+            [
+                {
+                    "text": "New Seminar Folder",
+                    "href": "https://example.sharepoint.com/personal/user/_layouts/15/onedrive.aspx?id=/folder",
+                    "rowText": "New Seminar Folder Modified October 6, 2025",
+                    "modifiedText": "Modified October 6, 2025",
+                }
+            ],
+            known_session_names={},
+            current_folder_url="https://example.sharepoint.com/root",
+            parent_name="",
+            root_url="https://example.sharepoint.com/root",
+        )
+
+        self.assertEqual(files, [])
+        self.assertEqual(len(folders), 1)
+        self.assertEqual(folders[0].name, "New Seminar Folder")
+
+    def test_unknown_folder_without_href_gets_child_url_from_parent_id(self):
+        parent_url = "https://example.sharepoint.com/personal/user/_layouts/15/onedrive.aspx?id=%2Fpersonal%2Fuser%2FDocuments%2FRecordings&viewid=abc"
+
+        files, folders = _entries_to_files_and_folders(
+            [
+                {
+                    "text": "From theory to praxis - Developing a unique business idea",
+                    "href": "",
+                    "rowText": "From theory to praxis - Developing a unique business idea\\n2025년 12월 1일\\n2개 항목",
+                    "modifiedText": "2025년 12월 1일",
+                }
+            ],
+            known_session_names={},
+            current_folder_url=parent_url,
+            parent_name="",
+            root_url=parent_url,
+        )
+
+        self.assertEqual(files, [])
+        self.assertEqual(len(folders), 1)
+        self.assertIn("From%20theory%20to%20praxis", folders[0].url)
+
+    def test_video_inside_unknown_folder_keeps_parent_session_name(self):
+        files, folders = _entries_to_files_and_folders(
+            [
+                {
+                    "text": "recording.mp4",
+                    "href": "https://example.sharepoint.com/personal/user/recording.mp4",
+                    "rowText": "recording.mp4 Modified October 6, 2025",
+                    "modifiedText": "Modified October 6, 2025",
+                }
+            ],
+            known_session_names={},
+            current_folder_url="https://example.sharepoint.com/folder",
+            parent_name="New Seminar Folder",
+            root_url="https://example.sharepoint.com/root",
+        )
+
+        self.assertEqual(folders, [])
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0].name, "recording.mp4")
+        self.assertEqual(files[0].parent_name, "New Seminar Folder")
+
+    def test_child_sharepoint_url_extends_onedrive_id(self):
+        parent_url = "https://example.sharepoint.com/personal/user/_layouts/15/onedrive.aspx?id=%2Fpersonal%2Fuser%2FDocuments%2FRecordings&viewid=abc"
+
+        child_url = _child_sharepoint_url(parent_url, "Part 1")
+
+        self.assertIn("Part%201", child_url)
+        self.assertIn("viewid=abc", child_url)
+
+    def test_nested_folder_keeps_top_level_session_name(self):
+        files, folders = _entries_to_files_and_folders(
+            [
+                {
+                    "text": "Part 1",
+                    "href": "https://example.sharepoint.com/personal/user/part-1",
+                    "rowText": "Part 1 Modified October 6, 2025",
+                    "modifiedText": "Modified October 6, 2025",
+                }
+            ],
+            known_session_names={},
+            current_folder_url="https://example.sharepoint.com/folder",
+            parent_name="From theory to praxis - Developing a unique business idea",
+            root_url="https://example.sharepoint.com/root",
+        )
+
+        self.assertEqual(files, [])
+        self.assertEqual(len(folders), 1)
+        self.assertEqual(folders[0].session_name, "From theory to praxis - Developing a unique business idea")
