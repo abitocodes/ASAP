@@ -1,0 +1,605 @@
+import re
+import time
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+from django.conf import settings
+from django.utils import timezone
+from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+from playwright.sync_api import sync_playwright
+
+from sessions.models import Session
+
+
+VIDEO_EXTENSIONS = (".mp4", ".mov", ".m4v", ".webm", ".avi", ".mkv", ".wmv")
+
+
+@dataclass
+class SharePointFile:
+    name: str
+    url: str
+    file_id: str = ""
+    size: int | None = None
+    modified_at: datetime | None = None
+
+
+@dataclass
+class SyncResult:
+    created: int = 0
+    updated: int = 0
+    skipped: int = 0
+
+
+@dataclass
+class WatchResult:
+    session_id: int
+    completed: bool
+    screenshot_path: str = ""
+    error: str = ""
+
+
+def _settings():
+    return settings.WATCH_TRACKER
+
+
+def _profile_dir():
+    return Path(_settings()["PLAYWRIGHT_PROFILE_DIR"])
+
+
+def _is_video_name(name):
+    return name.lower().endswith(VIDEO_EXTENSIONS)
+
+
+def _file_id_from_url(url):
+    parsed = urlparse(url)
+    return unquote(parsed.query or parsed.path)
+
+
+def _normalize_text(value):
+    text = (value or "").lower()
+    text = text.replace("&", " and ")
+    text = re.sub(r"\b([a-z0-9]+)[’']s\b", r"\1s", text)
+    text = re.sub(r"[’'`]", "", text)
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _matching_known_session_name(text, known_session_names):
+    normalized = _normalize_text(text)
+    if not normalized:
+        return ""
+    items = known_session_names.items() if hasattr(known_session_names, "items") else ((name, name) for name in known_session_names)
+    for normalized_name, original_name in items:
+        if normalized_name in normalized or normalized in normalized_name:
+            return original_name
+    return ""
+
+
+def _parse_sharepoint_modified_at(text):
+    if not text:
+        return None
+
+    normalized = re.sub(r"\s+", " ", text).strip()
+    now = timezone.localtime()
+    lower = normalized.lower()
+
+    if "yesterday" in lower:
+        return (now - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    if "today" in lower:
+        return now
+
+    candidates = []
+    patterns = [
+        r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?:[ T,]+\d{1,2}:\d{2}(?::\d{2})?\s*(?:AM|PM|am|pm)?)?",
+        r"\d{1,2}[-/.]\d{1,2}[-/.]\d{4}(?:[ T,]+\d{1,2}:\d{2}(?::\d{2})?\s*(?:AM|PM|am|pm)?)?",
+        r"\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}(?:,?\s+\d{1,2}:\d{2}\s*(?:AM|PM|am|pm)?)?",
+        r"[A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4}(?:,?\s+\d{1,2}:\d{2}\s*(?:AM|PM|am|pm)?)?",
+        r"\d{4}년\s*\d{1,2}월\s*\d{1,2}일(?:\s*\d{1,2}:\d{2})?",
+    ]
+    for pattern in patterns:
+        candidates.extend(match.group(0) for match in re.finditer(pattern, normalized))
+
+    formats = [
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%d",
+        "%Y/%m/%d %H:%M:%S",
+        "%Y/%m/%d %H:%M",
+        "%Y/%m/%d",
+        "%m/%d/%Y %I:%M %p",
+        "%m/%d/%Y %H:%M",
+        "%m/%d/%Y",
+        "%d/%m/%Y %I:%M %p",
+        "%d/%m/%Y %H:%M",
+        "%d/%m/%Y",
+        "%d %B %Y %I:%M %p",
+        "%d %B %Y %H:%M",
+        "%d %B %Y",
+        "%d %b %Y %I:%M %p",
+        "%d %b %Y %H:%M",
+        "%d %b %Y",
+        "%B %d %Y %I:%M %p",
+        "%B %d %Y %H:%M",
+        "%B %d %Y",
+        "%B %d, %Y %I:%M %p",
+        "%B %d, %Y %H:%M",
+        "%B %d, %Y",
+        "%b %d %Y %I:%M %p",
+        "%b %d %Y %H:%M",
+        "%b %d %Y",
+        "%b %d, %Y %I:%M %p",
+        "%b %d, %Y %H:%M",
+        "%b %d, %Y",
+        "%Y년 %m월 %d일 %H:%M",
+        "%Y년 %m월 %d일",
+    ]
+    for candidate in candidates:
+        variants = [
+            candidate.replace(".", "/").strip(),
+            candidate.replace(".", "/").replace(",", "").strip(),
+        ]
+        for cleaned in variants:
+            for fmt in formats:
+                try:
+                    parsed = datetime.strptime(cleaned, fmt)
+                except ValueError:
+                    continue
+                if timezone.is_naive(parsed):
+                    return timezone.make_aware(parsed, timezone.get_current_timezone())
+                return parsed
+    return None
+
+
+def _launch_context(playwright):
+    _profile_dir().mkdir(parents=True, exist_ok=True)
+    try:
+        return playwright.chromium.launch_persistent_context(
+            user_data_dir=str(_profile_dir()),
+            headless=False,
+            accept_downloads=True,
+            viewport={"width": 1440, "height": 1000},
+            locale="ko-KR",
+            args=["--lang=ko-KR"],
+        )
+    except PlaywrightError as exc:
+        message = str(exc)
+        if "Target page, context or browser has been closed" in message:
+            raise RuntimeError(
+                "자동화 브라우저 프로필이 이미 열려 있거나 잠겨 있습니다. "
+                "이전에 열린 Chromium/Chrome 창을 모두 닫고 다시 시도해 주세요."
+            ) from exc
+        raise
+
+
+def _extract_sharepoint_entries(page):
+    return page.locator("body").evaluate(
+        """() => {
+            const rowSelectors = [
+                '[data-automationid="DetailsRow"]',
+                '.ms-DetailsRow',
+                '[role="row"]',
+                'tr'
+            ];
+            const rows = Array.from(document.querySelectorAll(rowSelectors.join(',')));
+            const getText = el => (el?.innerText || el?.textContent || '').trim();
+            const getModifiedText = row => {
+                const selectors = [
+                    '[data-automation-key*="Modified" i]',
+                    '[data-automationid*="Modified" i]',
+                    '[aria-label*="Modified" i]',
+                    '[title*="Modified" i]'
+                ];
+                const pieces = [];
+                for (const selector of selectors) {
+                    row.querySelectorAll(selector).forEach(el => {
+                        pieces.push(el.getAttribute('aria-label') || '');
+                        pieces.push(el.getAttribute('title') || '');
+                        pieces.push(getText(el));
+                    });
+                }
+                pieces.push(row.getAttribute('aria-label') || '');
+                pieces.push(row.getAttribute('title') || '');
+                pieces.push(getText(row));
+                return pieces.filter(Boolean).join(' ');
+            };
+            const entries = [];
+            for (const row of rows) {
+                const rowEntry = {
+                    text: '',
+                    href: '',
+                    rowText: getText(row),
+                    modifiedText: getModifiedText(row)
+                };
+                entries.push(rowEntry);
+                row.querySelectorAll('a').forEach(a => {
+                    entries.push({
+                        text: getText(a),
+                        href: a.href || '',
+                        rowText: getText(row),
+                        modifiedText: getModifiedText(row)
+                    });
+                });
+            }
+            if (!entries.length) {
+                document.querySelectorAll('a').forEach(a => {
+                    entries.push({
+                        text: getText(a),
+                        href: a.href || '',
+                        rowText: '',
+                        modifiedText: ''
+                    });
+                });
+            }
+            return entries;
+        }"""
+    )
+
+
+def _has_sharepoint_file_entries(entries, known_session_names):
+    for entry in entries:
+        name = entry.get("text", "").strip()
+        href = entry.get("href", "").strip()
+        if not name and href:
+            name = unquote(Path(urlparse(href).path).name)
+        text_to_match = " ".join([name, entry.get("rowText", "")])
+        if name and _is_video_name(name):
+            return True
+        if _matching_known_session_name(text_to_match, known_session_names):
+            return True
+    return False
+
+
+def _entry_key(entry):
+    return (
+        _normalize_text(entry.get("text", "")),
+        entry.get("href", "").strip(),
+        _normalize_text(entry.get("rowText", "")),
+    )
+
+
+def _merge_entries(existing, incoming):
+    seen = {_entry_key(entry) for entry in existing}
+    added = 0
+    for entry in incoming:
+        key = _entry_key(entry)
+        if key in seen:
+            continue
+        seen.add(key)
+        existing.append(entry)
+        added += 1
+    return added
+
+
+def _matched_session_names(entries, known_session_names):
+    matched = set()
+    for entry in entries:
+        name = entry.get("text", "").strip()
+        row_text = entry.get("rowText", "")
+        match = _matching_known_session_name(" ".join([name, row_text]), known_session_names)
+        if match:
+            matched.add(_normalize_text(match))
+    return matched
+
+
+def _scroll_sharepoint_list(page):
+    return page.evaluate(
+        """() => {
+            const selectors = [
+                '[data-automationid="DetailsList"]',
+                '[data-automationid="DetailsList-contentWrapper"]',
+                '[role="grid"]',
+                '[role="main"]',
+                '.ms-ScrollablePane--contentContainer',
+                '.od-List',
+                'main'
+            ];
+            const candidates = [];
+            for (const selector of selectors) {
+                document.querySelectorAll(selector).forEach(el => {
+                    if (el.scrollHeight > el.clientHeight + 20) candidates.push(el);
+                });
+            }
+            document.querySelectorAll('div').forEach(el => {
+                if (el.scrollHeight > el.clientHeight + 120) candidates.push(el);
+            });
+            const unique = Array.from(new Set(candidates));
+            unique.sort((a, b) => (b.scrollHeight - b.clientHeight) - (a.scrollHeight - a.clientHeight));
+            const scroller = unique[0] || document.scrollingElement || document.documentElement;
+            const before = scroller.scrollTop;
+            const step = Math.max(500, Math.floor((scroller.clientHeight || window.innerHeight) * 0.85));
+            scroller.scrollTop = Math.min(scroller.scrollTop + step, scroller.scrollHeight);
+            window.scrollBy(0, step);
+            return {
+                before,
+                after: scroller.scrollTop,
+                max: Math.max(0, scroller.scrollHeight - scroller.clientHeight)
+            };
+        }"""
+    )
+
+
+def _collect_entries_with_scrolling(page, initial_entries, known_session_names):
+    entries = list(initial_entries)
+    total_known = len(known_session_names)
+    unchanged_steps = 0
+    previous_matched = _matched_session_names(entries, known_session_names)
+
+    for _ in range(80):
+        if total_known and len(previous_matched) >= total_known:
+            break
+
+        scroll_state = _scroll_sharepoint_list(page)
+        page.wait_for_timeout(1200)
+        try:
+            added = _merge_entries(entries, _extract_sharepoint_entries(page))
+        except Exception:
+            added = 0
+
+        current_matched = _matched_session_names(entries, known_session_names)
+        if added == 0 and current_matched == previous_matched:
+            unchanged_steps += 1
+        else:
+            unchanged_steps = 0
+        previous_matched = current_matched
+
+        at_bottom = scroll_state.get("after", 0) >= scroll_state.get("max", 0) - 5
+        if unchanged_steps >= 5 and at_bottom:
+            break
+        if unchanged_steps >= 8:
+            break
+
+    return entries
+
+
+def _wait_for_sharepoint_entries(page, wait_seconds, known_session_names):
+    deadline = time.monotonic() + wait_seconds
+    last_entries = []
+    authenticated_seen_at = None
+    while True:
+        try:
+            entries = _extract_sharepoint_entries(page)
+        except Exception:
+            entries = []
+        if _has_sharepoint_file_entries(entries, known_session_names):
+            return entries
+        current_url = page.url.lower()
+        if "login.microsoftonline.com" not in current_url and "sharepoint.com" in current_url:
+            authenticated_seen_at = authenticated_seen_at or time.monotonic()
+            if time.monotonic() - authenticated_seen_at >= 8:
+                return entries
+        last_entries = entries
+        if time.monotonic() >= deadline:
+            return last_entries
+        page.wait_for_timeout(2000)
+
+
+def collect_sharepoint_files(folder_url, wait_seconds=600, known_session_names=None):
+    known_session_names = known_session_names or set()
+    with sync_playwright() as playwright:
+        context = _launch_context(playwright)
+        page = context.new_page()
+        page.goto(folder_url, wait_until="domcontentloaded")
+        entries = _wait_for_sharepoint_entries(page, wait_seconds, known_session_names)
+        entries = _collect_entries_with_scrolling(page, entries, known_session_names)
+        files = []
+        seen = set()
+        for entry in entries:
+            name = entry.get("text", "").strip()
+            href = entry.get("href", "").strip()
+            if not name and href:
+                name = unquote(Path(urlparse(href).path).name)
+            row_text = entry.get("rowText", "")
+            matched_known_session = _matching_known_session_name(
+                " ".join([name, row_text]),
+                known_session_names,
+            )
+            if matched_known_session and (not name or not _is_video_name(name)):
+                name = matched_known_session
+            if not name:
+                continue
+            key = (name.lower(), href)
+            if key in seen:
+                continue
+            seen.add(key)
+            modified_at = _parse_sharepoint_modified_at(
+                " ".join(
+                    [
+                        entry.get("modifiedText", ""),
+                        entry.get("rowText", ""),
+                    ]
+                )
+            )
+            files.append(
+                SharePointFile(
+                    name=name,
+                    url=href or folder_url,
+                    file_id=_file_id_from_url(href or name),
+                    modified_at=modified_at,
+                )
+            )
+
+        context.close()
+        return files
+
+
+def sync_sharepoint_folder(folder_url, wait_seconds=600):
+    known_session_names = {
+        _normalize_text(name): name
+        for name in Session.objects.values_list("session_name", flat=True)
+    }
+    files = collect_sharepoint_files(
+        folder_url,
+        wait_seconds=wait_seconds,
+        known_session_names=known_session_names,
+    )
+    result = SyncResult()
+    now = timezone.now()
+
+    for file in files:
+        session = (
+            Session.objects.filter(video_name__iexact=file.name).first()
+            or Session.objects.filter(session_name__iexact=file.name).first()
+        )
+        if not session and not _is_video_name(file.name):
+            result.skipped += 1
+            continue
+
+        defaults = {
+            "video_name": file.name,
+            "sharepoint_url": file.url,
+            "source_file_id": file.file_id,
+            "source_folder_url": folder_url,
+            "sharepoint_modified_at": file.modified_at,
+            "file_size": file.size,
+            "synced_from_sharepoint_at": now,
+        }
+        if session:
+            for field, value in defaults.items():
+                setattr(session, field, value)
+            session.save()
+            result.updated += 1
+        else:
+            Session.objects.create(
+                session_name=Path(file.name).stem,
+                status=Session.Status.PENDING,
+                **defaults,
+            )
+            result.created += 1
+
+    return result
+
+
+def _media_state(page):
+    return page.evaluate(
+        """() => {
+            const media = Array.from(document.querySelectorAll('video, audio'))
+                .filter(el => Number.isFinite(el.duration) && el.duration > 0)[0];
+            if (!media) return null;
+            return {
+                currentTime: media.currentTime || 0,
+                duration: media.duration || 0,
+                ended: media.ended || false,
+                paused: media.paused || false
+            };
+        }"""
+    )
+
+
+def _click_play_if_needed(page):
+    candidates = [
+        "button[aria-label*='Play']",
+        "button[title*='Play']",
+        "button:has-text('Play')",
+        "button:has-text('재생')",
+    ]
+    for selector in candidates:
+        try:
+            button = page.locator(selector).first
+            if button.count():
+                button.click(timeout=2000)
+                return True
+        except Exception:
+            continue
+    try:
+        page.keyboard.press("Space")
+        return True
+    except Exception:
+        return False
+
+
+def _open_session_page(page, session):
+    target_url = session.sharepoint_url or session.source_folder_url or _settings()["DEFAULT_SHAREPOINT_URL"]
+    page.goto(target_url, wait_until="domcontentloaded")
+    page.wait_for_timeout(3000)
+
+    if session.sharepoint_url:
+        return
+
+    name_pattern = re.escape(session.video_name or session.session_name)
+    try:
+        link = page.get_by_text(re.compile(name_pattern, re.IGNORECASE)).first
+        link.click(timeout=5000)
+        page.wait_for_timeout(3000)
+    except PlaywrightTimeoutError:
+        raise RuntimeError(f"SharePoint에서 동영상을 찾지 못했습니다: {session.video_name or session.session_name}")
+
+
+def watch_next_uncompleted(max_wait_seconds=None):
+    session = (
+        Session.objects.filter(watch_completed=False)
+        .exclude(status=Session.Status.NOT_FOUND)
+        .order_by("-sharepoint_modified_at", "created_at")
+        .first()
+    )
+    if not session:
+        return None
+    return watch_session(session, max_wait_seconds=max_wait_seconds)
+
+
+def watch_session(session, max_wait_seconds=None):
+    max_wait_seconds = max_wait_seconds or 60 * 60 * 6
+    completion_ratio = _settings()["WATCH_COMPLETION_RATIO"]
+
+    with sync_playwright() as playwright:
+        context = _launch_context(playwright)
+        page = context.new_page()
+        try:
+            _open_session_page(page, session)
+            session.mark_started()
+            _click_play_if_needed(page)
+
+            start = time.monotonic()
+            last_position = 0
+            duration = None
+            while time.monotonic() - start < max_wait_seconds:
+                state = _media_state(page)
+                if state is None:
+                    _click_play_if_needed(page)
+                    page.wait_for_timeout(3000)
+                    continue
+
+                duration = state["duration"]
+                last_position = state["currentTime"]
+                session.last_watched_at = timezone.now()
+                session.duration_seconds = duration
+                session.progress_seconds = last_position
+                session.last_position_seconds = last_position
+                session.save(
+                    update_fields=[
+                        "last_watched_at",
+                        "duration_seconds",
+                        "progress_seconds",
+                        "last_position_seconds",
+                        "updated_at",
+                    ]
+                )
+
+                if state["ended"] or (duration and last_position / duration >= completion_ratio):
+                    screenshot_path = _save_completion_screenshot(page, session)
+                    session.mark_completed(screenshot_path, duration_seconds=duration, position_seconds=last_position)
+                    return WatchResult(session_id=session.id, completed=True, screenshot_path=screenshot_path)
+
+                if state["paused"]:
+                    _click_play_if_needed(page)
+                page.wait_for_timeout(5000)
+
+            raise RuntimeError("제한 시간 안에 시청 완료를 감지하지 못했습니다.")
+        except Exception as exc:
+            session.status = Session.Status.ERROR
+            session.automation_error = str(exc)
+            session.save(update_fields=["status", "automation_error", "updated_at"])
+            return WatchResult(session_id=session.id, completed=False, error=str(exc))
+        finally:
+            context.close()
+
+
+def _save_completion_screenshot(page, session):
+    screenshot_dir = Path(settings.MEDIA_ROOT) / "watch_screenshots"
+    screenshot_dir.mkdir(parents=True, exist_ok=True)
+    filename = f"session-{session.id}-{timezone.now().strftime('%Y%m%d-%H%M%S')}.png"
+    path = screenshot_dir / filename
+    page.screenshot(path=str(path), full_page=False)
+    return f"watch_screenshots/{filename}"

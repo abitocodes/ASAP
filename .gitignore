@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.py[cod]
+db.sqlite3
+media/watch_screenshots/*
+!media/watch_screenshots/.gitkeep
+.playwright-profile/

@@ -1,0 +1,113 @@
+{% extends "sessions/base.html" %}
+
+{% block content %}
+<section class="cards">
+  <article class="card">
+    <span class="label">전체</span>
+    <strong>{{ total_count }}</strong>
+  </article>
+  <article class="card complete">
+    <span class="label">완료</span>
+    <strong>{{ completed_count }}</strong>
+  </article>
+  <article class="card pending">
+    <span class="label">미완료</span>
+    <strong>{{ pending_count }}</strong>
+  </article>
+  <article class="card error">
+    <span class="label">오류</span>
+    <strong>{{ error_count }}</strong>
+  </article>
+</section>
+
+<section class="panel">
+  <h2>동기화 및 자동화</h2>
+  <div class="actions">
+    <form method="post" action="{% url 'sessions:sync_sharepoint' %}">
+      {% csrf_token %}
+      <h3>SharePoint 동기화</h3>
+      {{ sync_form.as_p }}
+      <button type="submit">동영상 목록 동기화</button>
+    </form>
+
+    <form method="post" action="{% url 'sessions:watch_next' %}">
+      {% csrf_token %}
+      <h3>다음 미완료 동영상 시청</h3>
+      {{ watch_form.as_p }}
+      <button type="submit">다음 동영상 열고 시청</button>
+    </form>
+  </div>
+</section>
+
+<section class="panel">
+  <h2>세션 목록</h2>
+  <p class="hint">이 화면은 SQLite 데이터베이스의 시청 상태만 표시합니다.</p>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>상태</th>
+          <th>세션 이름</th>
+          <th>SharePoint 수정일</th>
+          <th>동영상 이름</th>
+          <th>시청 시작</th>
+          <th>시청 완료</th>
+          <th>마지막 시청</th>
+          <th>완료 시각</th>
+          <th>스크린샷</th>
+          <th>작업</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for session in sessions %}
+          <tr class="row-{{ session.status }}">
+            <td><span class="badge">{{ session.get_status_display }}</span></td>
+            <td>{{ session.session_name }}</td>
+            <td>{{ session.sharepoint_modified_at|default:"-" }}</td>
+            <td>
+              {% if session.sharepoint_url %}
+                <a href="{{ session.sharepoint_url }}" target="_blank" rel="noreferrer">{{ session.video_name }}</a>
+              {% else %}
+                {{ session.video_name }}
+              {% endif %}
+            </td>
+            <td>{{ session.watch_started|yesno:"예,아니오" }}</td>
+            <td>{{ session.watch_completed|yesno:"예,아니오" }}</td>
+            <td>{{ session.last_watched_at|default:"-" }}</td>
+            <td>{{ session.completed_at|default:"-" }}</td>
+            <td>
+              {% if session.completion_screenshot_path %}
+                <a href="/media/{{ session.completion_screenshot_path }}" target="_blank">보기</a>
+              {% else %}
+                -
+              {% endif %}
+            </td>
+            <td class="inline-actions">
+              {% if not session.watch_completed %}
+                <form method="post" action="{% url 'sessions:watch_one' session.pk %}">
+                  {% csrf_token %}
+                  <input type="hidden" name="max_wait_minutes" value="360">
+                  <button type="submit">시청</button>
+                </form>
+              {% endif %}
+              <form method="post" action="{% url 'sessions:mark_not_found' session.pk %}">
+                {% csrf_token %}
+                <button type="submit" class="secondary">파일 없음</button>
+              </form>
+            </td>
+          </tr>
+          {% if session.automation_error %}
+            <tr class="error-detail">
+              <td colspan="10">{{ session.automation_error }}</td>
+            </tr>
+          {% endif %}
+        {% empty %}
+          <tr>
+            <td colspan="10">아직 등록된 세션이 없습니다. SharePoint 동기화 또는 초기 데이터 삽입 명령을 실행해 주세요.</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endblock %}
