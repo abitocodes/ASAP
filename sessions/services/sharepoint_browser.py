@@ -15,6 +15,23 @@ from sessions.models import Session
 
 
 VIDEO_EXTENSIONS = (".mp4", ".mov", ".m4v", ".webm", ".avi", ".mkv", ".wmv")
+ANSI_RESET = "\033[0m"
+ANSI_COLORS = {
+    "info": "\033[36m",
+    "scan": "\033[35m",
+    "folder": "\033[34m",
+    "video": "\033[32m",
+    "new": "\033[92m",
+    "existing": "\033[93m",
+    "skip": "\033[90m",
+    "delete": "\033[91m",
+    "done": "\033[96m",
+}
+
+
+def _log_sync(message, level="info"):
+    color = ANSI_COLORS.get(level, ANSI_COLORS["info"])
+    print(f"{color}[Sync] {message}{ANSI_RESET}", flush=True)
 
 
 @dataclass
@@ -145,6 +162,13 @@ def _is_probable_folder_entry(entry, root_url):
     if len(normalized) < 3:
         return False
     return True
+
+
+def _is_known_session_folder(name, row_text, known_session_names):
+    if not known_session_names:
+        return False
+    text = " ".join([name or "", row_text or ""])
+    return bool(_matching_known_session_name(text, known_session_names))
 
 
 def _parse_sharepoint_modified_at(text):
@@ -339,7 +363,7 @@ def _has_sharepoint_file_entries(entries, known_session_names):
         text_to_match = " ".join([name, entry.get("rowText", "")])
         if name and _is_video_name(name):
             return True
-        if _matching_known_session_name(text_to_match, known_session_names):
+        if _is_probable_folder_entry(entry, "") or _matching_known_session_name(text_to_match, known_session_names):
             return True
     return False
 
@@ -453,6 +477,22 @@ def _entry_modified_at(entry):
     )
 
 
+def _entry_is_folder(entry, root_url, known_session_names):
+    name = entry.get("text", "").strip()
+    href = entry.get("href", "").strip()
+    if not name and href:
+        name = unquote(Path(urlparse(href).path).name)
+    if not name or _is_video_name(name):
+        return False
+    row_text = entry.get("rowText", "")
+    if _is_known_session_folder(name, row_text, known_session_names):
+        return True
+    if _is_probable_folder_entry(entry, root_url):
+        return True
+    normalized_row = _normalize_text(row_text)
+    return "item" in normalized_row or "items" in normalized_row or "항목" in row_text
+
+
 def _entries_to_files_and_folders(entries, known_session_names, current_folder_url, parent_name, root_url):
     files = []
     folders = []
@@ -470,8 +510,6 @@ def _entries_to_files_and_folders(entries, known_session_names, current_folder_u
             " ".join([name, row_text]),
             known_session_names,
         )
-        if matched_known_session and (not name or not _is_video_name(name)):
-            name = matched_known_session
         if not name:
             continue
 
@@ -493,7 +531,7 @@ def _entries_to_files_and_folders(entries, known_session_names, current_folder_u
             )
             continue
 
-        if _is_probable_folder_entry(entry, root_url):
+        if _entry_is_folder(entry, root_url, known_session_names):
             folder_url = href or _child_sharepoint_url(current_folder_url, name)
             if not folder_url:
                 continue
@@ -510,22 +548,6 @@ def _entries_to_files_and_folders(entries, known_session_names, current_folder_u
                 )
             )
             continue
-
-        if matched_known_session:
-            key = (name.lower(), href or current_folder_url, parent_name)
-            if key in seen_files:
-                continue
-            seen_files.add(key)
-            files.append(
-                SharePointFile(
-                    name=name,
-                    url=href or current_folder_url,
-                    file_id=_file_id_from_url(href or name),
-                    modified_at=modified_at,
-                    parent_name=parent_name,
-                    folder_url=current_folder_url,
-                )
-            )
 
     return files, folders
 
@@ -554,6 +576,7 @@ def _wait_for_sharepoint_entries(page, wait_seconds, known_session_names):
 
 def collect_sharepoint_files(folder_url, wait_seconds=600, known_session_names=None):
     known_session_names = known_session_names or set()
+    _log_sync("Start browser-based sync.", "info")
     with sync_playwright() as playwright:
         context = _launch_context(playwright)
         page = context.new_page()
@@ -570,8 +593,10 @@ def collect_sharepoint_files(folder_url, wait_seconds=600, known_session_names=N
                 continue
             visited_folders.add(folder_key)
 
-            current_wait_seconds = wait_seconds if not folder.name else min(wait_seconds, 30)
+            current_wait_seconds = wait_seconds if not folder.name else min(wait_seconds, 45)
             current_session_name = folder.session_name or folder.name
+            folder_label = folder.name or "ROOT"
+            _log_sync(f"Open folder: {folder_label} / session={current_session_name or '-'} / depth={folder.depth}", "folder")
             page.goto(folder.url, wait_until="domcontentloaded")
             entries = _wait_for_sharepoint_entries(page, current_wait_seconds, known_session_names)
             entries = _collect_entries_with_scrolling(page, entries, known_session_names)
@@ -582,30 +607,49 @@ def collect_sharepoint_files(folder_url, wait_seconds=600, known_session_names=N
                 parent_name=current_session_name,
                 root_url=folder_url,
             )
+            _log_sync(
+                f"Scanned folder: {folder_label} / entries={len(entries)} / "
+                f"videos={len(folder_files)} / child_folders={len(child_folders)}",
+                "scan",
+            )
 
             for file in folder_files:
                 key = (file.name.lower(), file.url.lower(), file.parent_name.lower())
                 if key in seen_file_keys:
+                    _log_sync(f"Skip duplicate video: session={file.parent_name or '-'} / video={file.name}", "skip")
                     continue
                 seen_file_keys.add(key)
                 files.append(file)
+                _log_sync(f"Found video: session={file.parent_name or '-'} / video={file.name}", "video")
 
+            next_folders = []
             for child_folder in child_folders:
                 child_key = child_folder.url.lower()
                 if child_key not in visited_folders:
                     child_folder.session_name = current_session_name or child_folder.name
                     child_folder.depth = folder.depth + 1
-                    queue.append(child_folder)
+                    next_folders.append(child_folder)
+                    _log_sync(f"Queue child folder: {child_folder.name} / session={child_folder.session_name}", "folder")
+            queue = next_folders + queue
+            total_known_folders = len(visited_folders) + len(queue)
+            _log_sync(
+                f"Progress: folders={len(visited_folders)}/{total_known_folders} done / "
+                f"queued={len(queue)} / videos_found={len(files)}",
+                "done",
+            )
 
         context.close()
+        _log_sync(f"Browser scan complete: videos={len(files)}, visited_folders={len(visited_folders)}", "done")
         return files
 
 
 def sync_sharepoint_folder(folder_url, wait_seconds=600):
+    _log_sync("Start DB sync.", "info")
     known_session_names = {
         _normalize_text(name): name
         for name in Session.objects.values_list("session_name", flat=True)
     }
+    _log_sync(f"Loaded existing DB sessions: {len(known_session_names)}", "info")
     files = collect_sharepoint_files(
         folder_url,
         wait_seconds=wait_seconds,
@@ -619,12 +663,14 @@ def sync_sharepoint_folder(folder_url, wait_seconds=600):
         if file.parent_name and _is_video_name(file.name)
     }
     if parents_with_real_videos:
-        Session.objects.filter(
+        deleted_count, _ = Session.objects.filter(
             session_name__in=parents_with_real_videos,
             video_name__in=parents_with_real_videos,
             watch_started=False,
             watch_completed=False,
         ).delete()
+        if deleted_count:
+            _log_sync(f"Deleted placeholder sessions: {deleted_count}", "delete")
 
     for file in files:
         session = (
@@ -633,7 +679,15 @@ def sync_sharepoint_folder(folder_url, wait_seconds=600):
         )
         if not session and not _is_video_name(file.name):
             result.skipped += 1
+            _log_sync(f"DB skip non-video item: {file.name}", "skip")
             continue
+
+        state_label = "EXISTING" if session else "NEW"
+        state_level = "existing" if session else "new"
+        _log_sync(
+            f"Video status: {state_label} / session={file.parent_name or (session.session_name if session else '-')} / video={file.name}",
+            state_level,
+        )
 
         defaults = {
             "video_name": file.name,
@@ -649,14 +703,17 @@ def sync_sharepoint_folder(folder_url, wait_seconds=600):
                 setattr(session, field, value)
             session.save()
             result.updated += 1
+            _log_sync(f"DB update: session={session.session_name} / video={file.name}", "existing")
         else:
-            Session.objects.create(
+            created_session = Session.objects.create(
                 session_name=file.parent_name or Path(file.name).stem,
                 status=Session.Status.PENDING,
                 **defaults,
             )
             result.created += 1
+            _log_sync(f"DB create: session={created_session.session_name} / video={file.name}", "new")
 
+    _log_sync(f"DB sync complete: created={result.created}, updated={result.updated}, skipped={result.skipped}", "done")
     return result
 
 

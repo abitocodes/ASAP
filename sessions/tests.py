@@ -212,6 +212,46 @@ class SharePointEntryExtractionTests(TestCase):
         self.assertEqual(len(folders), 1)
         self.assertEqual(folders[0].session_name, "Week 1")
 
+    def test_known_session_non_video_entry_is_not_returned_as_file(self):
+        files, folders = _entries_to_files_and_folders(
+            [
+                {
+                    "text": "Week 1",
+                    "href": "",
+                    "rowText": "Week 1",
+                    "modifiedText": "",
+                }
+            ],
+            known_session_names={_normalize_text("Week 1"): "Week 1"},
+            current_folder_url="https://example.sharepoint.com/root",
+            parent_name="",
+            root_url="https://example.sharepoint.com/root",
+        )
+
+        self.assertEqual(files, [])
+        self.assertEqual(folders, [])
+
+    def test_date_child_folder_under_known_session_is_traversed(self):
+        files, folders = _entries_to_files_and_folders(
+            [
+                {
+                    "text": "08 May",
+                    "href": "",
+                    "rowText": "08 May\\nMay 7, 2025\\n2 items",
+                    "modifiedText": "May 7, 2025",
+                }
+            ],
+            known_session_names={_normalize_text("Week 1"): "Week 1"},
+            current_folder_url="https://example.sharepoint.com/personal/user/_layouts/15/onedrive.aspx?id=%2Fpersonal%2Fuser%2FDocuments%2FRecordings%2FWeek%201",
+            parent_name="Week 1",
+            root_url="https://example.sharepoint.com/root",
+        )
+
+        self.assertEqual(files, [])
+        self.assertEqual(len(folders), 1)
+        self.assertEqual(folders[0].name, "08 May")
+        self.assertEqual(folders[0].session_name, "Week 1")
+
 
 class SharePointSyncTests(TestCase):
     def test_real_videos_replace_unwatched_placeholder_session(self):
