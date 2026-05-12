@@ -110,14 +110,14 @@
             <td class="border-b border-slate-200 p-2.5 align-top whitespace-nowrap">{{ session.completed_at|default:"-" }}</td>
             <td class="border-b border-slate-200 p-2.5 align-top whitespace-nowrap">
               {% if session.completion_screenshot_path %}
-                <button type="button" class="text-blue-700 underline" onclick="document.getElementById('screenshot-{{ session.pk }}').showModal()">보기</button>
+                <button type="button" class="text-blue-700 underline" onclick="openScreenshotDialog('screenshot-{{ session.pk }}')">보기</button>
                 <dialog id="screenshot-{{ session.pk }}" class="w-[min(1100px,calc(100vw-32px))] rounded-2xl border-0 p-0 shadow-2xl backdrop:bg-slate-900/60">
                   <div class="bg-white p-4">
                     <div class="mb-3 flex items-center justify-between gap-4">
                       <h3 class="overflow-hidden text-ellipsis whitespace-nowrap text-lg font-semibold" title="{{ session.video_name }}">{{ session.video_name }}</h3>
                       <button type="button" class="rounded-lg bg-slate-600 px-4 py-2 font-bold text-white" onclick="document.getElementById('screenshot-{{ session.pk }}').close()">닫기</button>
                     </div>
-                    <img class="max-h-[80vh] w-full rounded-lg object-contain" src="/media/{{ session.completion_screenshot_path }}" alt="{{ session.video_name }} 완료 스크린샷">
+                    <img class="max-h-[80vh] w-full rounded-lg object-contain" data-src="/media/{{ session.completion_screenshot_path }}" alt="{{ session.video_name }} 완료 스크린샷">
                   </div>
                 </dialog>
               {% else %}
@@ -153,6 +153,14 @@
 <script>
   const continuousWatchButton = document.getElementById("continuous-watch-button");
   const continuousWatchStatus = document.getElementById("continuous-watch-status");
+
+  function openScreenshotDialog(dialogId) {
+    const dialog = document.getElementById(dialogId);
+    if (!dialog) return;
+    const image = dialog.querySelector("img[data-src]");
+    if (image && !image.src) image.src = image.dataset.src;
+    dialog.showModal();
+  }
 
   function setContinuousWatchState(isRunning, stopRequested) {
     if (!continuousWatchButton || !continuousWatchStatus) return;

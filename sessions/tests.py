@@ -12,8 +12,12 @@ from sessions.services.sharepoint_browser import (
     _child_sharepoint_url,
     _entries_to_files_and_folders,
     _matching_known_session_name,
+    _next_uncompleted_session,
     _normalize_text,
     _parse_sharepoint_modified_at,
+    _resume_position_seconds,
+    _save_current_media_progress,
+    _seek_to_resume_position,
     sync_sharepoint_folder,
 )
 
@@ -70,7 +74,8 @@ class DashboardTests(TestCase):
         self.assertContains(response, "보기")
         self.assertContains(response, 'id="screenshot-')
         self.assertContains(response, '<dialog id="screenshot-', html=False)
-        self.assertContains(response, 'src="/media/watch_screenshots/completed.png"')
+        self.assertContains(response, 'data-src="/media/watch_screenshots/completed.png"')
+        self.assertNotContains(response, ' src="/media/watch_screenshots/completed.png"')
         self.assertNotContains(response, 'target="_blank"')
         self.assertContains(response, "disabled>완료</button>", html=False)
         self.assertNotContains(response, "파일 없음")
@@ -107,6 +112,23 @@ class InitialSessionDataTests(TestCase):
         self.assertIn("02 April - Launch", INITIAL_SESSIONS)
 
 
+class SessionModelTests(TestCase):
+    def test_mark_completed_clears_previous_automation_error(self):
+        session = Session.objects.create(
+            session_name="Recovered Session",
+            video_name="Recovered Video.mp4",
+            status=Session.Status.ERROR,
+            automation_error="이전 자동화 오류",
+        )
+
+        session.mark_completed("watch_screenshots/recovered.png", duration_seconds=100, position_seconds=99)
+        session.refresh_from_db()
+
+        self.assertEqual(session.status, Session.Status.COMPLETED)
+        self.assertTrue(session.watch_completed)
+        self.assertEqual(session.automation_error, "")
+
+
 class WatchViewTests(TestCase):
     def test_watch_next_starts_continuous_sequence_without_video_count_limit(self):
         Session.objects.create(session_name="Pending Session", video_name="Pending Video.mp4")
@@ -129,6 +151,122 @@ class WatchViewTests(TestCase):
 
         self.assertEqual(response.status_code, 302)
         request_stop.assert_called_once_with()
+
+
+class WatchResumeTests(TestCase):
+    def test_next_uncompleted_session_prioritizes_in_progress_session(self):
+        fresh = Session.objects.create(
+            session_name="Fresh Session",
+            video_name="Fresh Video.mp4",
+            sharepoint_modified_at=timezone.make_aware(datetime(2026, 1, 1)),
+        )
+        resumed = Session.objects.create(
+            session_name="Resume Session",
+            video_name="Resume Video.mp4",
+            status=Session.Status.WATCHING,
+            last_position_seconds=120,
+            progress_seconds=120,
+            duration_seconds=600,
+            last_watched_at=timezone.now(),
+        )
+
+        self.assertEqual(_next_uncompleted_session(), resumed)
+        self.assertNotEqual(_next_uncompleted_session(), fresh)
+
+    def test_next_uncompleted_session_skips_error_placeholder_without_progress(self):
+        placeholder = Session.objects.create(
+            session_name="Truncated Placeholder",
+            video_name="Truncated Placeholder",
+            status=Session.Status.ERROR,
+            automation_error="SharePoint에서 동영상을 찾지 못했습니다.",
+        )
+        real_video = Session.objects.create(
+            session_name="Real Session",
+            video_name="Real Video.mp4",
+            status=Session.Status.PENDING,
+        )
+
+        self.assertEqual(_next_uncompleted_session(), real_video)
+        self.assertNotEqual(_next_uncompleted_session(), placeholder)
+
+    def test_next_uncompleted_session_retries_error_session_with_progress(self):
+        fresh = Session.objects.create(session_name="Fresh Session", video_name="Fresh Video.mp4")
+        retryable = Session.objects.create(
+            session_name="Retryable Session",
+            video_name="Retryable Video.mp4",
+            status=Session.Status.ERROR,
+            last_position_seconds=120,
+            progress_seconds=120,
+            duration_seconds=600,
+            last_watched_at=timezone.now(),
+        )
+
+        self.assertEqual(_next_uncompleted_session(), retryable)
+        self.assertNotEqual(_next_uncompleted_session(), fresh)
+
+    def test_resume_position_rewinds_saved_progress(self):
+        session = Session(
+            session_name="Resume Session",
+            video_name="Resume Video.mp4",
+            last_position_seconds=180,
+            duration_seconds=600,
+        )
+
+        self.assertEqual(_resume_position_seconds(session), 120)
+
+    def test_resume_position_starts_from_beginning_for_short_progress(self):
+        session = Session(
+            session_name="Resume Session",
+            video_name="Resume Video.mp4",
+            last_position_seconds=20,
+            duration_seconds=600,
+        )
+
+        self.assertEqual(_resume_position_seconds(session), 0)
+
+    def test_seek_to_resume_position_sets_media_current_time(self):
+        class FakePage:
+            def __init__(self):
+                self.position = None
+
+            def evaluate(self, script, position):
+                self.position = position
+                return position
+
+        session = Session(
+            session_name="Resume Session",
+            video_name="Resume Video.mp4",
+            last_position_seconds=180,
+            duration_seconds=600,
+        )
+        page = FakePage()
+
+        self.assertEqual(_seek_to_resume_position(page, session), 120)
+        self.assertEqual(page.position, 120)
+
+    def test_save_current_media_progress_persists_position_for_stop_resume(self):
+        class FakePage:
+            def evaluate(self, script):
+                return {
+                    "currentTime": 245,
+                    "duration": 1000,
+                    "ended": False,
+                    "paused": False,
+                }
+
+        session = Session.objects.create(
+            session_name="Resume Session",
+            video_name="Resume Video.mp4",
+            status=Session.Status.WATCHING,
+        )
+
+        _save_current_media_progress(FakePage(), session, log_label="Saved progress on stop")
+        session.refresh_from_db()
+
+        self.assertEqual(session.last_position_seconds, 245)
+        self.assertEqual(session.progress_seconds, 245)
+        self.assertEqual(session.duration_seconds, 1000)
+        self.assertIsNotNone(session.last_watched_at)
 
 
 class SharePointDateParseTests(TestCase):

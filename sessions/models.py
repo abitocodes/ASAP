@@ -68,6 +68,7 @@ class Session(models.Model):
         self.watch_started = True
         self.watch_completed = True
         self.status = self.Status.COMPLETED
+        self.automation_error = ""
         self.last_watched_at = now
         self.completed_at = now
         self.completion_screenshot_path = screenshot_path

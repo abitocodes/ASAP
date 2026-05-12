@@ -5,3 +5,4 @@ db.sqlite3
 media/watch_screenshots/*
 !media/watch_screenshots/.gitkeep
 .playwright-profile/
+.continuous-watch-stop

@@ -1,7 +1,10 @@
-import threading
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 from django.contrib import messages
-from django.db import close_old_connections
+from django.conf import settings
 from django.db.models import Count, F, Q
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
@@ -11,42 +14,38 @@ from django.views.decorators.http import require_POST
 
 from .forms import SharePointSyncForm, WatchForm
 from .models import Session
-from .services.sharepoint_browser import WatchBatchResult, sync_sharepoint_folder, watch_session, watch_uncompleted_sequence
+from .services.sharepoint_browser import sync_sharepoint_folder, watch_session
 
 
-_watch_lock = threading.Lock()
-_watch_thread = None
-_watch_stop_event = None
+_watch_process = None
 _watch_state = {
     "running": False,
     "started_at": None,
     "stop_requested": False,
-    "last_result": None,
+    "last_returncode": None,
     "last_error": "",
 }
 
 
+def _continuous_watch_stop_file():
+    return Path(settings.BASE_DIR) / ".continuous-watch-stop"
+
+
 def _watch_status_snapshot():
-    global _watch_thread
-    with _watch_lock:
-        running = bool(_watch_thread and _watch_thread.is_alive())
-        if not running and _watch_state["running"]:
-            _watch_state["running"] = False
-        last_result = _watch_state["last_result"]
-        return {
-            "running": running,
-            "started_at": _watch_state["started_at"].isoformat() if _watch_state["started_at"] else None,
-            "stop_requested": _watch_state["stop_requested"],
-            "last_error": _watch_state["last_error"],
-            "last_result": {
-                "attempted": last_result.attempted,
-                "completed": last_result.completed,
-                "failed": last_result.failed,
-                "stopped": last_result.stopped,
-            }
-            if last_result
-            else None,
-        }
+    global _watch_process
+    returncode = _watch_process.poll() if _watch_process else None
+    running = bool(_watch_process and returncode is None)
+    if not running and _watch_state["running"]:
+        _watch_state["running"] = False
+        _watch_state["stop_requested"] = False
+        _watch_state["last_returncode"] = returncode
+    return {
+        "running": running,
+        "started_at": _watch_state["started_at"].isoformat() if _watch_state["started_at"] else None,
+        "stop_requested": _watch_state["stop_requested"],
+        "last_error": _watch_state["last_error"],
+        "last_returncode": _watch_state["last_returncode"],
+    }
 
 
 def _continuous_watch_is_running():
@@ -54,50 +53,39 @@ def _continuous_watch_is_running():
 
 
 def _request_continuous_watch_stop():
-    with _watch_lock:
-        if not (_watch_thread and _watch_thread.is_alive()):
-            return False
-        _watch_state["stop_requested"] = True
-        if _watch_stop_event:
-            _watch_stop_event.set()
-        return True
-
-
-def _run_continuous_watch(max_wait_seconds, stop_event):
-    close_old_connections()
-    result = WatchBatchResult()
-    error = ""
-    try:
-        result = watch_uncompleted_sequence(max_wait_seconds=max_wait_seconds, max_sessions=None, stop_event=stop_event)
-    except Exception as exc:
-        error = str(exc)
-    finally:
-        close_old_connections()
-        with _watch_lock:
-            _watch_state["running"] = False
-            _watch_state["stop_requested"] = False
-            _watch_state["last_result"] = result
-            _watch_state["last_error"] = error
+    if not _continuous_watch_is_running():
+        return False
+    _watch_state["stop_requested"] = True
+    _continuous_watch_stop_file().write_text("stop", encoding="utf-8")
+    return True
 
 
 def _start_continuous_watch(max_wait_seconds):
-    global _watch_thread, _watch_stop_event
-    with _watch_lock:
-        if _watch_thread and _watch_thread.is_alive():
-            return False
-        _watch_stop_event = threading.Event()
-        _watch_state["running"] = True
-        _watch_state["started_at"] = timezone.now()
-        _watch_state["stop_requested"] = False
-        _watch_state["last_error"] = ""
-        _watch_thread = threading.Thread(
-            target=_run_continuous_watch,
-            args=(max_wait_seconds, _watch_stop_event),
-            daemon=True,
-            name="continuous-watch",
-        )
-        _watch_thread.start()
-        return True
+    global _watch_process
+    if _continuous_watch_is_running():
+        return False
+
+    stop_file = _continuous_watch_stop_file()
+    if stop_file.exists():
+        stop_file.unlink()
+
+    command = [
+        sys.executable,
+        str(Path(settings.BASE_DIR) / "manage.py"),
+        "watch_continuous",
+        "--max-wait-seconds",
+        str(max_wait_seconds),
+        "--stop-file",
+        str(stop_file),
+    ]
+    process_env = {**os.environ, "DJANGO_ALLOW_ASYNC_UNSAFE": "true"}
+    _watch_process = subprocess.Popen(command, cwd=str(settings.BASE_DIR), env=process_env)
+    _watch_state["running"] = True
+    _watch_state["started_at"] = timezone.now()
+    _watch_state["stop_requested"] = False
+    _watch_state["last_returncode"] = None
+    _watch_state["last_error"] = ""
+    return True
 
 
 def dashboard(request):

@@ -6,9 +6,9 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, urlencode, unquote, urlparse, urlunparse
 
 from django.conf import settings
+from django.db.models import Case, IntegerField, When
 from django.utils import timezone
 from playwright.sync_api import Error as PlaywrightError
-from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
 from sessions.models import Session
@@ -786,28 +786,107 @@ def _pause_media_for_screenshot(page):
         return False
 
 
+def _wait_for_media(page, timeout_ms=15000):
+    deadline = time.monotonic() + (timeout_ms / 1000)
+    while time.monotonic() < deadline:
+        try:
+            if _media_state(page) is not None:
+                return True
+        except Exception:
+            pass
+        page.wait_for_timeout(1000)
+    return False
+
+
+def _video_click_terms(session):
+    video_name = session.video_name or session.session_name
+    stem = Path(video_name).stem
+    terms = [video_name, stem]
+    if len(stem) > 35:
+        terms.append(stem[:35])
+    return [term for term in dict.fromkeys(terms) if term]
+
+
+def _click_video_from_listing(page, session):
+    selected_term = ""
+    for term in _video_click_terms(session):
+        pattern = re.compile(re.escape(term), re.IGNORECASE)
+        try:
+            target = page.get_by_text(pattern).first
+            if not target.count():
+                continue
+            selected_term = term
+            break
+        except Exception as exc:
+            _log_watch(f"Video item lookup failed for term='{term}': {exc}", "progress")
+            continue
+
+    if not selected_term:
+        return False
+
+    pattern = re.compile(re.escape(selected_term), re.IGNORECASE)
+    try:
+        target = page.get_by_text(pattern).first
+        _log_watch(f"Click video item in folder listing once: {selected_term}", "progress")
+        opened_page = None
+        clicked = False
+        try:
+            with page.context.expect_page(timeout=5000) as page_info:
+                target.click(timeout=5000)
+                clicked = True
+            opened_page = page_info.value
+            opened_page.wait_for_load_state("domcontentloaded", timeout=15000)
+            _log_watch(f"Video opened in a new tab: {opened_page.url}", "progress")
+        except Exception:
+            if not clicked:
+                target.click(timeout=5000)
+    except Exception as exc:
+        _log_watch(f"Video item click failed for term='{selected_term}': {exc}", "progress")
+        return None
+
+    candidate_pages = [opened_page, page] if opened_page else [page]
+    for candidate_page in candidate_pages:
+        if candidate_page and _wait_for_media(candidate_page, timeout_ms=90000):
+            return candidate_page
+
+    _log_watch(
+        f"Video item was clicked, but no video player appeared within 90 seconds: {selected_term}",
+        "error",
+    )
+    return None
+
+
 def _open_session_page(page, session):
     target_url = session.sharepoint_url or session.source_folder_url or _settings()["DEFAULT_SHAREPOINT_URL"]
+    _log_watch(f"Navigate to SharePoint location: {target_url}", "progress")
     page.goto(target_url, wait_until="domcontentloaded")
     page.wait_for_timeout(3000)
 
-    if session.sharepoint_url:
-        return
+    if _wait_for_media(page, timeout_ms=5000):
+        return page
 
-    name_pattern = re.escape(session.video_name or session.session_name)
-    try:
-        link = page.get_by_text(re.compile(name_pattern, re.IGNORECASE)).first
-        link.click(timeout=5000)
-        page.wait_for_timeout(3000)
-    except PlaywrightTimeoutError:
-        raise RuntimeError(f"SharePoint에서 동영상을 찾지 못했습니다: {session.video_name or session.session_name}")
+    video_page = _click_video_from_listing(page, session)
+    if video_page:
+        _click_play_if_needed(video_page)
+        return video_page
+
+    raise RuntimeError(f"SharePoint에서 동영상을 찾지 못했습니다: {session.video_name or session.session_name}")
 
 
 def _next_uncompleted_session():
     return (
         Session.objects.filter(watch_completed=False)
         .exclude(status=Session.Status.NOT_FOUND)
-        .order_by("-sharepoint_modified_at", "created_at")
+        .exclude(status=Session.Status.ERROR, last_position_seconds__lte=30)
+        .annotate(
+            resume_priority=Case(
+                When(status=Session.Status.WATCHING, then=0),
+                When(last_position_seconds__gt=30, then=1),
+                default=2,
+                output_field=IntegerField(),
+            )
+        )
+        .order_by("resume_priority", "-last_watched_at", "-sharepoint_modified_at", "created_at")
         .first()
     )
 
@@ -832,7 +911,6 @@ def watch_uncompleted_sequence(max_wait_seconds=None, max_sessions=None, stop_ev
 
     with sync_playwright() as playwright:
         context = _launch_context(playwright)
-        page = context.new_page()
         try:
             index = 1
             while max_sessions is None or index <= max_sessions:
@@ -847,7 +925,16 @@ def watch_uncompleted_sequence(max_wait_seconds=None, max_sessions=None, stop_ev
                     break
 
                 _log_watch(f"Queue item {index}: session={session.session_name} / video={session.video_name}", "watch")
-                item_result = _watch_session_on_page(page, session, max_wait_seconds=max_wait_seconds, stop_event=stop_event)
+                page = context.new_page()
+                try:
+                    item_result = _watch_session_on_page(page, session, max_wait_seconds=max_wait_seconds, stop_event=stop_event)
+                finally:
+                    for open_page in list(context.pages):
+                        try:
+                            open_page.close()
+                        except Exception:
+                            pass
+                    _log_watch(f"Closed video tabs for session={session.session_name}", "progress")
                 result.results.append(item_result)
 
                 if item_result.completed:
@@ -911,13 +998,85 @@ def _format_seconds(seconds):
     return f"{minutes:02d}:{secs:02d}"
 
 
+def _resume_position_seconds(session, rewind_seconds=60, min_resume_seconds=30):
+    position = session.last_position_seconds or session.progress_seconds or 0
+    if position <= min_resume_seconds:
+        return 0
+    resume_position = max(position - rewind_seconds, 0)
+    if session.duration_seconds and resume_position >= session.duration_seconds:
+        return max(session.duration_seconds - rewind_seconds, 0)
+    return resume_position
+
+
+def _seek_to_resume_position(page, session):
+    resume_position = _resume_position_seconds(session)
+    original_position = session.last_position_seconds or session.progress_seconds or 0
+    if resume_position <= 0:
+        return 0
+
+    try:
+        applied_position = page.evaluate(
+            """position => {
+                const media = Array.from(document.querySelectorAll('video, audio'))
+                    .filter(el => Number.isFinite(el.duration) && el.duration > 0)[0];
+                if (!media) return null;
+                media.currentTime = Math.min(position, Math.max(media.duration - 1, 0));
+                return media.currentTime || 0;
+            }""",
+            resume_position,
+        )
+    except Exception as exc:
+        _log_watch(f"Resume seek failed: {exc}", "error")
+        return 0
+
+    if applied_position is None:
+        return 0
+
+    _log_watch(
+        f"Resume video from {_format_seconds(original_position)}, "
+        f"rewound to {_format_seconds(applied_position)}",
+        "progress",
+    )
+    return applied_position
+
+
+def _save_current_media_progress(page, session, log_label="Saved progress"):
+    state = _media_state(page)
+    if state is None:
+        return None
+
+    duration = state["duration"]
+    position = state["currentTime"]
+    session.last_watched_at = timezone.now()
+    session.duration_seconds = duration
+    session.progress_seconds = position
+    session.last_position_seconds = position
+    session.save(
+        update_fields=[
+            "last_watched_at",
+            "duration_seconds",
+            "progress_seconds",
+            "last_position_seconds",
+            "updated_at",
+        ]
+    )
+    percent = int((position / duration) * 100) if duration else 0
+    _log_watch(
+        f"{log_label}: {percent}% ({_format_seconds(position)} / {_format_seconds(duration)}) "
+        f"paused={state['paused']} ended={state['ended']}",
+        "progress",
+    )
+    return state
+
+
 def _watch_session_on_page(page, session, max_wait_seconds, stop_event=None):
     completion_ratio = _settings()["WATCH_COMPLETION_RATIO"]
     try:
         _log_watch(f"Open video page: session={session.session_name} / video={session.video_name}", "watch")
-        _open_session_page(page, session)
+        page = _open_session_page(page, session)
         session.mark_started()
         _log_watch(f"Marked started: id={session.id}", "progress")
+        _seek_to_resume_position(page, session)
         _click_play_if_needed(page)
 
         start = time.monotonic()
@@ -927,12 +1086,13 @@ def _watch_session_on_page(page, session, max_wait_seconds, stop_event=None):
         last_logged_at = 0
         while time.monotonic() - start < max_wait_seconds:
             if stop_event and stop_event.is_set():
-                _log_watch("Stop requested; leaving current video without marking it completed.", "error")
+                _log_watch("Stop requested; saving current video position before stopping.", "error")
+                _save_current_media_progress(page, session, log_label="Saved progress on stop")
                 session.status = Session.Status.PENDING
                 session.save(update_fields=["status", "updated_at"])
                 return WatchResult(session_id=session.id, completed=False, stopped=True)
 
-            state = _media_state(page)
+            state = _save_current_media_progress(page, session)
             if state is None:
                 _log_watch("Waiting for video player to appear.", "progress")
                 _click_play_if_needed(page)
@@ -941,29 +1101,11 @@ def _watch_session_on_page(page, session, max_wait_seconds, stop_event=None):
 
             duration = state["duration"]
             last_position = state["currentTime"]
-            session.last_watched_at = timezone.now()
-            session.duration_seconds = duration
-            session.progress_seconds = last_position
-            session.last_position_seconds = last_position
-            session.save(
-                update_fields=[
-                    "last_watched_at",
-                    "duration_seconds",
-                    "progress_seconds",
-                    "last_position_seconds",
-                    "updated_at",
-                ]
-            )
 
             percent = int((last_position / duration) * 100) if duration else 0
             should_log_percent = percent >= last_logged_percent + 10
             should_log_time = time.monotonic() - last_logged_at >= 60
             if should_log_percent or should_log_time:
-                _log_watch(
-                    f"Progress: {percent}% ({_format_seconds(last_position)} / {_format_seconds(duration)}) "
-                    f"paused={state['paused']} ended={state['ended']}",
-                    "progress",
-                )
                 last_logged_percent = max(last_logged_percent, percent)
                 last_logged_at = time.monotonic()
 
@@ -975,6 +1117,7 @@ def _watch_session_on_page(page, session, max_wait_seconds, stop_event=None):
                 )
                 _pause_media_for_screenshot(page)
                 screenshot_path = _save_completion_screenshot(page, session)
+                _log_watch(f"Completion screenshot saved: {screenshot_path}", "done")
                 session.mark_completed(screenshot_path, duration_seconds=duration, position_seconds=last_position)
                 return WatchResult(session_id=session.id, completed=True, screenshot_path=screenshot_path)
 
